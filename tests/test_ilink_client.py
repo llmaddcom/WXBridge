@@ -145,3 +145,105 @@ async def test_poll_qrcode_status_confirmed() -> None:
 
     assert data["status"] == "confirmed"
     assert data["bot_token"] == "new_token"
+
+
+# ----------------------------------------------------------------
+# v2.4.6 协议升级回归测试
+# ----------------------------------------------------------------
+
+def _capture_transport(captured: list[httpx.Request], json_body: dict | None = None) -> httpx.MockTransport:
+    """记录收到的请求，返回固定响应"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(status_code=200, json=json_body or {"ret": 0})
+    return httpx.MockTransport(handler)
+
+
+async def test_headers_carry_app_id_and_client_version() -> None:
+    """所有业务请求都应带 iLink-App-Id / iLink-App-ClientVersion（v2.4.3）"""
+    captured: list[httpx.Request] = []
+    transport = _capture_transport(captured, {"errcode": None, "get_updates_buf": "c", "msgs": []})
+    async with httpx.AsyncClient(transport=transport) as client:
+        ilink = ILinkClient(bot_token="tok")
+        await ilink.getupdates(client, "")
+    req = captured[0]
+    assert req.headers["iLink-App-Id"] == "bot"
+    # 2.4.6 → (2<<16)|(4<<8)|6 = 132102
+    assert req.headers["iLink-App-ClientVersion"] == "132102"
+
+
+async def test_base_info_has_bot_agent_and_version() -> None:
+    captured: list[httpx.Request] = []
+    transport = _capture_transport(captured, {"errcode": None, "get_updates_buf": "c", "msgs": []})
+    async with httpx.AsyncClient(transport=transport) as client:
+        ilink = ILinkClient(bot_token="tok")
+        await ilink.getupdates(client, "")
+    body = json.loads(captured[0].content)
+    assert body["base_info"]["channel_version"] == "2.4.6"
+    assert body["base_info"]["bot_agent"] == "OpenClaw"
+
+
+async def test_sendtyping_uses_ilink_user_id() -> None:
+    """sendtyping 字段名应为 ilink_user_id，不含 to_user_id/context_token（官方 SDK）"""
+    captured: list[httpx.Request] = []
+    transport = _capture_transport(captured, {"ret": 0})
+    async with httpx.AsyncClient(transport=transport) as client:
+        ilink = ILinkClient(bot_token="tok")
+        await ilink.sendtyping(client, "user1", "ctx1", "ticket1", status=1)
+    body = json.loads(captured[0].content)
+    assert body["ilink_user_id"] == "user1"
+    assert body["typing_ticket"] == "ticket1"
+    assert "to_user_id" not in body
+    assert "context_token" not in body
+
+
+async def test_getconfig_uses_ilink_user_id() -> None:
+    captured: list[httpx.Request] = []
+    transport = _capture_transport(captured, {"typing_ticket": "t"})
+    async with httpx.AsyncClient(transport=transport) as client:
+        ilink = ILinkClient(bot_token="tok")
+        await ilink.getconfig(client, "user1", "ctx1")
+    body = json.loads(captured[0].content)
+    assert body["ilink_user_id"] == "user1"
+    assert "to_user_id" not in body
+
+
+async def test_sendmessage_ret_nonzero_is_failure() -> None:
+    transport = _make_transport([{"json": {"ret": -1, "errmsg": "boom"}}])
+    async with httpx.AsyncClient(transport=transport) as client:
+        ilink = ILinkClient(bot_token="tok")
+        ok = await ilink.sendmessage(client, "u", "ctx", "hi")
+    assert ok is False
+
+
+async def test_download_media_prefers_full_url() -> None:
+    """提供 full_url 时应直接用它下载，不走 CDN 拼接（v2.3.x+）"""
+    pytest.importorskip("cryptography")
+    from wxbridge.media import aes_encrypt, generate_aes_key, aes_key_to_b64
+    key = generate_aes_key()
+    ciphertext = aes_encrypt(b"hello-media", key)
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(status_code=200, content=ciphertext)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ilink = ILinkClient(bot_token="tok")
+        data = await ilink.download_media(
+            client, "ignored", aes_key_to_b64(key),
+            full_url="https://direct.example.com/dl?x=1",
+        )
+    assert data == b"hello-media"
+    assert str(captured[0].url) == "https://direct.example.com/dl?x=1"
+
+
+async def test_get_qrcode_is_post_with_local_tokens() -> None:
+    captured: list[httpx.Request] = []
+    transport = _capture_transport(captured, {"qrcode": "q", "qrcode_img_content": "img"})
+    async with httpx.AsyncClient(transport=transport) as client:
+        ilink = ILinkClient(bot_token="")
+        await ilink.get_qrcode(client, local_token_list=["a", "b"])
+    assert captured[0].method == "POST"
+    body = json.loads(captured[0].content)
+    assert body["local_token_list"] == ["a", "b"]

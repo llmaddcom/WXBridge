@@ -187,6 +187,8 @@ class WeixinBridge:
                     if bot_token != current_token:
                         ilink = ILinkClient(bot_token=bot_token, base_url=base_url)
                         current_token = bot_token
+                        # 官方 v2.1.10：账号上线时通知服务端（失败不影响收发）
+                        await ilink.notify(http_client, start=True)
 
                     cursor = await self._storage.get(WEIXIN_CURSOR) or ""
 
@@ -244,6 +246,10 @@ class WeixinBridge:
                         )
                         self._pending_tasks.add(task)
                         task.add_done_callback(self._pending_tasks.discard)
+
+                # 正常退出（self._running=False）时通知服务端账号下线
+                if ilink is not None:
+                    await ilink.notify(http_client, start=False)
 
         logger.info("WeChat bridge 主循环退出")
 
@@ -376,11 +382,15 @@ class WeixinBridge:
                 pass  # 语音且无 STT 文字：需下载 SILK
             else:
                 continue
-            if not item.encrypt_query_param or not item.aes_key:
+            # 官方 v2.3.x+：encrypt_query_param 与 full_url 有其一即可下载
+            if not (item.encrypt_query_param or item.full_url) or not item.aes_key:
                 continue
             try:
                 item.media_bytes = await ilink.download_media(
-                    http_client, item.encrypt_query_param, item.aes_key
+                    http_client,
+                    item.encrypt_query_param or "",
+                    item.aes_key,
+                    full_url=item.full_url or "",
                 )
                 logger.debug(
                     "WeChat bridge: 媒体下载完成 | type=%d | size=%d | from=%s",
@@ -400,6 +410,8 @@ class WeixinBridge:
         reply: Reply,
     ) -> None:
         """按序发送 Reply 中的每个 ReplyItem"""
+        import uuid
+        run_id = str(uuid.uuid4())  # 一次回复的标识，跨多条消息保持一致（官方 v2.4.4）
         for item in reply.items:
             if isinstance(item, TextReplyItem):
                 text = item.text
@@ -410,6 +422,7 @@ class WeixinBridge:
                     to_user_id=msg.from_user_id,
                     context_token=msg.context_token,
                     text=text,
+                    run_id=run_id,
                 )
                 if ok:
                     logger.info(
@@ -434,6 +447,7 @@ class WeixinBridge:
                         to_user_id=msg.from_user_id,
                         context_token=msg.context_token,
                         item_list=[item_dict],
+                        run_id=run_id,
                     )
                     if ok:
                         logger.info(
