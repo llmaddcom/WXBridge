@@ -1,7 +1,12 @@
 # 腾讯微信 iLink Bot 官方 SDK 深度参考
 
-> 基于 `@tencent-weixin/openclaw-weixin` v2.0.1（2026-03-22）逆向分析
-> 源码路径：`/tmp/openclaw_extract/package/src/`
+> 基线：`@tencent-weixin/openclaw-weixin` **v2.4.6**（2026-06-22，npm 最新）
+> 初版基于 v2.0.1；本文档已按 v2.4.6 源码全量校订。
+> 版本间协议变化见 [§10 v2.0.1 → v2.4.6 协议变更](#10-v201--v246-协议变更)。
+
+> ⚠️ **两处旧版勘误**（v2.0.1 文档写错，v2.4.6 已核实）：
+> 1. CDN 媒体上传是 **POST**，不是 PUT（见 §5）。
+> 2. `getuploadurl` 响应字段是 `upload_param` / `upload_full_url`，不是 `encrypt_query_param`（见 §5）。
 
 ---
 
@@ -394,63 +399,64 @@ IMAGE (2) > VIDEO (5) > FILE (4) > VOICE 无STT文字时 (3)
 
 ---
 
-## 5. CDN 上传完整流程（含关键纠正）
+## 5. CDN 上传完整流程（v2.4.6 校订）
 
 ### 完整上传流程
 
 ```
-1. 生成随机 16 字节 AES 密钥（Buffer）
+1. 生成随机 16 字节 AES 密钥（filekey = randomBytes(16).hex()，32 位 hex）
 
 2. AES-128-ECB + PKCS7 加密原始文件字节
+   密文大小 filesize = ceil((rawsize+1)/16)*16（PKCS7 必加一个填充块）
 
 3. POST /ilink/bot/getuploadurl
    请求体：{
-     filekey: "<random-uuid>",
-     media_type: 1,          // 1=图片, 2=视频, 4=文件
+     filekey: "<32位 hex>",
+     media_type: 1,          // UploadMediaType：1=图片, 2=视频, 3=文件, 4=语音
+     to_user_id: "<目标用户 iLink UID>",
      rawsize: <原始文件大小>,
      rawfilemd5: "<原始文件MD5 hex>",
      filesize: <加密后文件大小>,
-     aeskey: "<aeskey.toString('hex')>"  // ⚠️ 传 hex 字符串，不是 base64
+     no_need_thumb: true,    // 官方恒传 true，从不上传缩略图
+     aeskey: "<aeskey.toString('hex')>",  // ⚠️ 传 hex 字符串，不是 base64
+     base_info: { channel_version, bot_agent }
    }
    响应体：{
-     upload_url: "<PUT 上传地址>",
-     encrypt_query_param: "<上传用参数（不是下载用参数！）>"
+     upload_full_url: "<服务端直出的完整上传 URL，优先>",  // v2.3.x+ 新增
+     upload_param: "<上传用参数（拼接回退用，不是下载参数！）>",
+     thumb_upload_param: "..."
    }
 
-4. PUT <upload_url>
+4. POST <upload_full_url 或 {cdn}/upload?encrypted_query_param={upload_param}&filekey={filekey}>
+   Method: POST（⚠️ 不是 PUT！）
    Body: 加密后的文件字节
+   Header: Content-Type: application/octet-stream
    ⚠️ 响应头 x-encrypted-param 即为出站消息用的 encrypt_query_param
+   错误信息在响应头 x-error-message
 
 5. 构造 sendmessage item：
-   encrypt_query_param = response.headers["x-encrypted-param"]  // 来自 CDN PUT 响应头
+   encrypt_query_param = response.headers["x-encrypted-param"]  // 来自 CDN POST 响应头
    aes_key = Buffer.from(aeskey).toString("base64")             // 转 base64 传给微信
+   encrypt_type = 1
 ```
 
-### ⚠️ 关键纠正：`encrypt_query_param` 来源
+### ⚠️ 关键点：上传是 POST，`encrypt_query_param` 来自响应头
 
-**错误理解**：`encrypt_query_param` 来自 `getuploadurl` 响应体
-
-**正确行为**：`encrypt_query_param`（用于出站消息 / 接收方下载）来自 **CDN PUT 请求的响应头 `x-encrypted-param`**
-
-```typescript
-// cdn-upload.ts
-const uploadResp = await fetch(uploadUrl, { method: "PUT", body: encryptedBuffer })
-const downloadParam = uploadResp.headers.get("x-encrypted-param")  // ← 这里！
-```
-
-`getuploadurl` 响应体中的 `encrypt_query_param` 是**上传参数**（用于构造 PUT URL），不是出站消息的下载参数。
-
-### CDN 上传 URL 构造
+- CDN 上传用 **POST**（`cdn-upload.ts`），旧文档写的 PUT 有误。
+- 出站消息 / 接收方下载用的 `encrypt_query_param` 来自 **CDN POST 响应头 `x-encrypted-param`**。
+- `getuploadurl` 响应体里的是 `upload_param` / `upload_full_url`（**上传参数**），不是下载参数。
 
 ```typescript
-// cdn-url.ts
-`${cdnBaseUrl}/upload?encrypted_query_param=${encodeURIComponent(uploadParam)}&filekey=${encodeURIComponent(filekey)}`
+// cdn-upload.ts（v2.4.6）
+const url = uploadFullUrl || `${cdnBaseUrl}/upload?encrypted_query_param=${enc(uploadParam)}&filekey=${enc(filekey)}`
+const uploadResp = await fetch(url, { method: "POST", body: encryptedBuffer })
+const downloadParam = uploadResp.headers.get("x-encrypted-param")  // ← 出站消息用这个
 ```
 
 ### CDN 上传重试
 
-- 最多 **3 次**（`UPLOAD_MAX_RETRIES = 3`）
-- 5xx → 重试
+- 最多 **3 次**（`UPLOAD_MAX_RETRIES = 3`），三次之间**无退避延迟**
+- 5xx / 网络错误 → 重试
 - 4xx → 立即终止
 
 ---
@@ -535,3 +541,38 @@ else:
 ### getupdates 动态超时
 
 服务端可在响应中返回 `longpolling_timeout_ms` 动态调整客户端下次轮询等待时间，SDK 自动应用。
+
+---
+
+## 10. v2.0.1 → v2.4.6 协议变更
+
+按对 WXBridge（Python 自实现同协议）的影响排序。标注 [协议]=线上请求/响应变化，[行为]=客户端行为，[内部]=纯 SDK 重构可忽略。
+
+| # | 版本 | 变更 | 类型 | WXBridge 动作 |
+|---|---|---|---|---|
+| 1 | 2.4.3 | **所有** CGI 请求带 `iLink-App-Id: bot` + `iLink-App-ClientVersion`（uint32：`major<<16\|minor<<8\|patch`，2.4.6=132102） | [协议] | 全量补齐请求头 |
+| 2 | 2.4.5 | `sendmessage` 响应 `{ret,errmsg}` 有意义，`ret!=0` 即失败 | [协议] | 解析 ret，记录 errmsg |
+| 3 | 2.3.x | 下载 `media.full_url` / 上传 `upload_full_url` 服务端直出，优先于 `encrypt_query_param` 拼接 | [协议] | 判空 `encrypt_query_param OR full_url` |
+| 4 | 2.4.4 | 新消息类型 `TOOL_CALL_START=11` / `TOOL_CALL_RESULT=12` + `run_id` 字段 | [协议] | 入站容忍 11/12；出站补 run_id |
+| 5 | 2.3.1 | `bot_agent` 加入 `base_info`（UA，ASCII ≤256 字节，默认 "OpenClaw"） | [协议] | base_info 补 bot_agent |
+| 6 | 2.3.1 | `get_bot_qrcode` GET→POST + `local_token_list`；QR 新状态 `scaned_but_redirect`(切 redirect_host)/`need_verifycode`(加 verify_code)/`verify_code_blocked`/`binded_redirect`；登录固定打 `ilinkai.weixin.qq.com` | [协议] | 重写扫码登录流程 |
+| 7 | 2.1.10 | 新端点 `POST ilink/bot/msg/notifystart` / `notifystop`（body 仅 base_info） | [协议] | 可选，启停时通知 |
+| 8 | 2.4.2 | 移除手动 `Content-Length` 头 | [协议] | Python HTTP 库自动处理，无需动作 |
+| — | 2.4.5 | 错误码 -14 常量改名 `SESSION_EXPIRED`→`STALE_TOKEN`，**值不变** | [内部] | 现有 -14 处理仍有效 |
+| — | 2.1.x | `markdown-filter`（流式选择性过滤，非全转纯文本）、`outbound-hooks`、`reply-progress-sender` | [行为] | 服务端不强制，可选对齐 |
+
+**端点全集（v2.4.6）**：`getupdates`、`getuploadurl`、`sendmessage`、`getconfig`、`sendtyping`、`get_bot_qrcode`(POST)、`get_qrcode_status`(GET)、`msg/notifystart`、`msg/notifystop`。
+
+### 消息类型枚举更新（v2.4.6）
+
+| 值 | 枚举名 | 方向 | 说明 |
+|---|---|---|---|
+| 11 | TOOL_CALL_START | 出站 | AI 工具调用开始，`tool_call_start_item{tool_name,tool_call_id}` |
+| 12 | TOOL_CALL_RESULT | 出站 | 工具调用结果，`tool_call_result_item{tool_name,tool_call_id,status}` |
+
+入站用户内容类型仍只有 TEXT/IMAGE/VOICE/FILE/VIDEO（0-5）；无表情/位置/名片/链接卡片/系统事件；**群消息不支持**（`group_id` 字段存在但全 SDK 不读取，仅私聊）。
+
+### getconfig / sendtyping 字段（v2.4.6 核实）
+
+- `getconfig` 请求：`ilink_user_id` + `context_token`（**不是** `to_user_id`）
+- `sendtyping` 请求：`ilink_user_id` + `typing_ticket` + `status`（**无** `to_user_id` / `context_token`）

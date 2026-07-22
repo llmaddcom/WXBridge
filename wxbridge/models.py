@@ -17,12 +17,13 @@ class MessageItem(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    type: int  # 1=TEXT, 2=IMAGE, 3=VOICE(STT), 4=FILE, 5=VIDEO
+    type: int  # 1=TEXT, 2=IMAGE, 3=VOICE(STT), 4=FILE, 5=VIDEO, 11/12=工具调用(忽略)
     text: str | None = None  # TEXT 或语音 STT 转写时有值
 
     # 媒体 CDN 引用字段（来自 API 响应，type=2/4/5 时填充）
     encrypt_query_param: str | None = None  # CDN 下载 query string
     aes_key: str | None = None              # Base64 编码的 AES-128 密钥
+    full_url: str | None = None             # 服务端直出完整下载 URL（官方 v2.3.x+，优先）
 
     # 文件元数据（type=4 时填充）
     filename: str | None = None
@@ -179,6 +180,7 @@ def parse_messages_from_raw(raw: list[dict[str, Any]]) -> list[WeixinMessage]:
                     type=t,
                     encrypt_query_param=media.get("encrypt_query_param") or img.get("encrypt_query_param"),
                     aes_key=aes_key,
+                    full_url=media.get("full_url") or img.get("full_url"),
                 ))
 
             elif t == 4:
@@ -189,6 +191,7 @@ def parse_messages_from_raw(raw: list[dict[str, Any]]) -> list[WeixinMessage]:
                     type=t,
                     encrypt_query_param=media.get("encrypt_query_param") or fi.get("encrypt_query_param"),
                     aes_key=media.get("aes_key") or fi.get("aes_key"),
+                    full_url=media.get("full_url") or fi.get("full_url"),
                     filename=fi.get("file_name") or fi.get("name"),
                     filesize=fi.get("rawsize"),
                 ))
@@ -201,7 +204,12 @@ def parse_messages_from_raw(raw: list[dict[str, Any]]) -> list[WeixinMessage]:
                     type=t,
                     encrypt_query_param=media.get("encrypt_query_param") or vi.get("encrypt_query_param"),
                     aes_key=media.get("aes_key") or vi.get("aes_key"),
+                    full_url=media.get("full_url") or vi.get("full_url"),
                 ))
+
+            elif t in (11, 12):
+                # 工具调用进度消息（官方 v2.4.4），桥接层不处理，跳过避免噪音
+                continue
 
             else:
                 items.append(MessageItem(type=t))

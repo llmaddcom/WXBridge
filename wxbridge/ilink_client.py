@@ -26,7 +26,32 @@ from .models import WeixinMessage, parse_messages_from_raw
 logger = logging.getLogger(__name__)
 
 ILINK_BASE_URL = "https://ilinkai.weixin.qq.com"
-CHANNEL_VERSION = "2.0.1"
+# 登录相关请求固定打这个地址（官方 SDK login-qr.ts FIXED_BASE_URL），
+# 与业务 base_url 可能不同（业务地址在扫码成功后由服务端下发 baseurl）。
+ILINK_LOGIN_BASE_URL = "https://ilinkai.weixin.qq.com"
+CHANNEL_VERSION = "2.4.6"
+# iLink-App-Id：官方 package.json ilink_appid = "bot"
+ILINK_APP_ID = "bot"
+# base_info.bot_agent：官方默认 "OpenClaw"，用于模拟官方流量特征
+BOT_AGENT = "OpenClaw"
+
+
+def _client_version_uint32(version: str = CHANNEL_VERSION) -> str:
+    """
+    将版本号编码为 iLink-App-ClientVersion（uint32 十进制字符串）。
+
+    官方 SDK api.ts buildClientVersion：major<<16 | minor<<8 | patch。
+    例：2.4.6 → (2<<16)|(4<<8)|6 = 132102
+    """
+    parts = (version.split(".") + ["0", "0", "0"])[:3]
+    try:
+        major, minor, patch = (int(p) & 0xFF for p in parts)
+    except ValueError:
+        major, minor, patch = 2, 4, 6
+    return str((major << 16) | (minor << 8) | patch)
+
+
+_CLIENT_VERSION = _client_version_uint32()
 
 # 媒体类型映射（字符串 → sendmessage item_list type 整数）
 MEDIA_TYPE_MAP: dict[str, int] = {
@@ -55,7 +80,8 @@ _TIMEOUT_CDN = 60          # CDN 上传/下载可能较慢
 _TIMEOUT_TYPING = 10
 
 # 单条文本消息长度上限（分段发送时每段不超过此字符数）
-_MAX_MESSAGE_LENGTH = 2000
+# 官方 SDK textChunkLimit = 4000（channel.ts），按 JS UTF-16 字符计
+_MAX_MESSAGE_LENGTH = 4000
 
 
 # ----------------------------------------------------------------
@@ -78,11 +104,25 @@ def _auth_headers(bot_token: str) -> dict[str, str]:
         "AuthorizationType": "ilink_bot_token",
         "Authorization": f"Bearer {bot_token}",
         "X-WECHAT-UIN": _make_uin_header(),
+        # 官方 v2.4.3 起所有 CGI 请求都携带这两个头（api.ts buildCommonHeaders）
+        "iLink-App-Id": ILINK_APP_ID,
+        "iLink-App-ClientVersion": _CLIENT_VERSION,
+    }
+
+
+def _qr_headers() -> dict[str, str]:
+    """登录/扫码相关请求的头（无 bot_token，但带 App-Id/ClientVersion 指纹）"""
+    return {
+        "Content-Type": "application/json",
+        "X-WECHAT-UIN": _make_uin_header(),
+        "iLink-App-Id": ILINK_APP_ID,
+        "iLink-App-ClientVersion": _CLIENT_VERSION,
     }
 
 
 def _base_info() -> dict[str, str]:
-    return {"channel_version": CHANNEL_VERSION}
+    # 官方 v2.3.1 起 base_info 增加 bot_agent（UA 语义，ASCII，≤256 字节）
+    return {"channel_version": CHANNEL_VERSION, "bot_agent": BOT_AGENT}
 
 
 class ILinkHTTPError(Exception):
@@ -127,7 +167,7 @@ async def upload_to_cdn(
         filekey:          本次上传的 filekey（upload_param 路径时必填）
 
     Returns:
-        CDN POST 响应头 x-encrypted-param（用作出站消息的 encrypt_query_param）
+        CDN 响应头 x-encrypted-param（用作出站消息的 encrypt_query_param）
     """
     import urllib.parse
     from .media import CDN_BASE_URL
@@ -157,6 +197,8 @@ async def upload_to_cdn(
                 err_msg = resp.headers.get("x-error-message") or resp.text
                 raise ILinkHTTPError(resp.status_code, f"CDN 上传客户端错误 {resp.status_code}: {err_msg}")
             _check_response(resp)
+            # 注意：x-encrypted-param 是下载凭证，不要 info 级打印完整响应头（含签名参数）
+            logger.debug("CDN upload response: status=%s", resp.status_code)
             download_param = resp.headers.get("x-encrypted-param", "")
             if not download_param:
                 raise ValueError("CDN 上传响应缺少 x-encrypted-param 头")
@@ -218,7 +260,7 @@ async def upload_media(
     # sendmessage MessageItemType → getuploadurl UploadMediaType 转换
     upload_type = _MSG_TYPE_TO_UPLOAD_TYPE.get(media_type_int, 3)  # 默认 FILE=3
 
-    # 官方 SDK 使用 randomBytes(16).toString("hex") 作为 filekey（32 字符 hex）
+    # filekey：官方 SDK 用 randomBytes(16).hex()（32 位 hex），对齐其指纹
     filekey = os.urandom(16).hex()
     upload_info = await ilink.getuploadurl(
         client,
@@ -236,7 +278,8 @@ async def upload_media(
     upload_full_url = (upload_info.get("upload_full_url") or "").strip()
     upload_param_str = upload_info.get("upload_param") or ""
     if not upload_full_url and not upload_param_str:
-        raise ValueError(f"getuploadurl 未返回可用上传 URL，完整响应：{upload_info}")
+        keys = list(upload_info.keys())
+        raise ValueError(f"getuploadurl 未返回 upload_full_url / upload_param，响应键：{keys}")
 
     # 从 CDN POST 响应头取 encrypt_query_param（官方 SDK cdn-upload.ts）
     encrypt_query_param = await upload_to_cdn(
@@ -271,7 +314,10 @@ async def upload_media(
             item_inner["file_name"] = filename
         item_inner["len"] = str(raw_size)
 
-    return {"type": media_type_int, field_name: item_inner}
+    result = {"type": media_type_int, field_name: item_inner}
+    # 不 info 级打印完整 item（含 aes_key）
+    logger.debug("upload_media 构造 item | type=%d | enc_size=%d", media_type_int, enc_size)
+    return result
 
 
 # ----------------------------------------------------------------
@@ -329,6 +375,7 @@ class ILinkClient:
         item_list: list[dict[str, Any]],
         client_id: str | None = None,
         suppress_empty_token_warn: bool = False,
+        run_id: str | None = None,
     ) -> bool:
         """
         通用 sendmessage，支持任意 item_list（文本、图片、文件、视频等）。
@@ -339,6 +386,7 @@ class ILinkClient:
             item_list: 符合 iLink API 格式的条目列表
             suppress_empty_token_warn: 调用方故意传空 context_token 时设为 True，
                                        避免产生误导性 WARNING（如任务汇报推送场景）。
+            run_id:    一次回复的标识（官方 v2.4.4，可选，跨多条消息保持一致）
 
         Returns:
             True=成功，False=接口返回错误
@@ -346,28 +394,35 @@ class ILinkClient:
         if not context_token and not suppress_empty_token_warn:
             logger.warning("sendmessage_items: context_token 为空，消息可能无法关联")
 
+        msg_payload: dict[str, Any] = {
+            "from_user_id": "",
+            "to_user_id": to_user_id,
+            "client_id": client_id or str(uuid.uuid4()),
+            "message_type": 2,
+            "message_state": 2,
+            "context_token": context_token,
+            "item_list": item_list,
+        }
+        if run_id:
+            msg_payload["run_id"] = run_id
+
         resp = await client.post(
             self._url("/ilink/bot/sendmessage"),
             headers=_auth_headers(self.bot_token),
-            json={
-                "msg": {
-                    "from_user_id": "",
-                    "to_user_id": to_user_id,
-                    "client_id": client_id or str(uuid.uuid4()),
-                    "message_type": 2,
-                    "message_state": 2,
-                    "context_token": context_token,
-                    "item_list": item_list,
-                },
-                "base_info": _base_info(),
-            },
+            json={"msg": msg_payload, "base_info": _base_info()},
             timeout=_TIMEOUT_SEND,
         )
         _check_response(resp)
         data = resp.json()
-        logger.debug("sendmessage response: %s", data)
         ret = data.get("ret")
-        return ret == 0 or ret is None
+        # 官方 v2.4.5 起 sendmessage 响应 {ret, errmsg} 有意义，ret!=0 即失败。
+        # ret 缺失（None）仅出现在旧服务端返回空体时，兼容性保留为成功。
+        if ret not in (0, None):
+            logger.warning(
+                "sendmessage 返回错误 | ret=%s | errmsg=%s", ret, data.get("errmsg", "")
+            )
+            return False
+        return True
 
     async def sendmessage(
         self,
@@ -376,6 +431,7 @@ class ILinkClient:
         context_token: str,
         text: str,
         client_id: str | None = None,
+        run_id: str | None = None,
     ) -> bool:
         """
         发送文本消息（内部委托给 sendmessage_items）
@@ -398,6 +454,7 @@ class ILinkClient:
                 context_token=context_token,
                 item_list=[{"type": 1, "text_item": {"text": chunk}}],
                 client_id=client_id,
+                run_id=run_id,
             )
             if not result:
                 ok = False
@@ -408,6 +465,7 @@ class ILinkClient:
         client: httpx.AsyncClient,
         encrypt_query_param: str,
         aes_key_b64: str,
+        full_url: str = "",
     ) -> bytes:
         """
         从 CDN 下载并解密媒体文件。
@@ -415,6 +473,7 @@ class ILinkClient:
         Args:
             encrypt_query_param: 来自消息 item 的 CDN query string（base64 编码）
             aes_key_b64:         来自消息 item 的 Base64 AES 密钥
+            full_url:            服务端直出的完整下载 URL（优先，官方 v2.3.x+ media.full_url）
 
         Returns:
             解密后的原始字节
@@ -424,8 +483,12 @@ class ILinkClient:
 
         from .media import CDN_BASE_URL
         import urllib.parse
-        # 官方 SDK cdn-url.ts：/download?encrypted_query_param={url_encoded_param}
-        url = f"{CDN_BASE_URL}/download?encrypted_query_param={urllib.parse.quote(encrypt_query_param)}"
+        # 官方 v2.3.x+：优先用服务端直出 full_url，否则回退客户端拼接
+        if full_url:
+            url = full_url
+        else:
+            # 官方 SDK cdn-url.ts：/download?encrypted_query_param={url_encoded_param}
+            url = f"{CDN_BASE_URL}/download?encrypted_query_param={urllib.parse.quote(encrypt_query_param)}"
         resp = await client.get(url, timeout=_TIMEOUT_CDN)
         _check_response(resp)
 
@@ -449,7 +512,8 @@ class ILinkClient:
             self._url("/ilink/bot/getconfig"),
             headers=_auth_headers(self.bot_token),
             json={
-                "to_user_id": to_user_id,
+                # 官方 SDK api.ts：getconfig 用 ilink_user_id（不是 to_user_id）
+                "ilink_user_id": to_user_id,
                 "context_token": context_token,
                 "base_info": _base_info(),
             },
@@ -480,8 +544,9 @@ class ILinkClient:
             self._url("/ilink/bot/sendtyping"),
             headers=_auth_headers(self.bot_token),
             json={
-                "to_user_id": to_user_id,
-                "context_token": context_token,
+                # 官方 SDK：sendtyping 只发 ilink_user_id + typing_ticket + status
+                # （无 to_user_id / context_token）
+                "ilink_user_id": to_user_id,
                 "typing_ticket": typing_ticket,
                 "status": status,
                 "base_info": _base_info(),
@@ -519,7 +584,8 @@ class ILinkClient:
             no_need_thumb:  是否跳过缩略图上传 URL，默认 True
 
         Returns:
-            原始 API 响应，upload_param 字段为字符串（CDN 上传 encrypted_query_param）
+            原始 API 响应；含 upload_full_url（服务端直出完整上传 URL，优先）
+            或 upload_param（客户端拼接用参数）。
         """
         resp = await client.post(
             self._url("/ilink/bot/getuploadurl"),
@@ -538,20 +604,34 @@ class ILinkClient:
             timeout=_TIMEOUT_DEFAULT,
         )
         _check_response(resp)
-        return resp.json()  # type: ignore[no-any-return]
+        data = resp.json()
+        keys = list(data.keys()) if isinstance(data, dict) else data
+        logger.debug("getuploadurl response keys=%s", keys)
+        return data  # type: ignore[no-any-return]
 
     async def get_qrcode(
-        self, client: httpx.AsyncClient
+        self, client: httpx.AsyncClient, local_token_list: list[str] | None = None
     ) -> tuple[str, str]:
         """
         申请登录二维码（无需 token）
 
+        官方 v2.3.1：get_bot_qrcode 从 GET 改为 POST，body 带 local_token_list
+        （本机最近最多 10 个 bot_token，用于服务端识别"已绑定本端"→binded_redirect）。
+
+        Args:
+            local_token_list: 本机已有的 bot_token 列表（最多取前 10 个）
+
         Returns:
             (qrcode_token, qrcode_img_content)
         """
-        resp = await client.get(
+        resp = await client.post(
             self._url("/ilink/bot/get_bot_qrcode"),
-            params={"bot_type": "3"},
+            headers=_qr_headers(),
+            json={
+                "bot_type": "3",
+                "local_token_list": (local_token_list or [])[:10],
+                "base_info": _base_info(),
+            },
             timeout=_TIMEOUT_DEFAULT,
         )
         resp.raise_for_status()
@@ -559,20 +639,54 @@ class ILinkClient:
         return data["qrcode"], data.get("qrcode_img_content", "")
 
     async def poll_qrcode_status(
-        self, client: httpx.AsyncClient, qrcode_token: str
+        self,
+        client: httpx.AsyncClient,
+        qrcode_token: str,
+        verify_code: str = "",
     ) -> dict[str, Any]:
         """
         轮询扫码状态（长轮询，约 35s 才返回）
 
-        Returns 原始响应字典：
-          status: "wait" | "scaned" | "confirmed" | "expired"
-          confirmed 时含 bot_token, ilink_bot_id, baseurl
+        Args:
+            qrcode_token: get_qrcode 返回的 qrcode token
+            verify_code:  需要验证码时（need_verifycode 状态）回传的验证码
+
+        Returns 原始响应字典，status 可能为：
+          wait / scaned / confirmed / expired
+          scaned_but_redirect（带 redirect_host，需切换轮询域名重试）
+          need_verifycode / verify_code_blocked
+          binded_redirect（已绑定本端，视为登录成功 no-op）
+        confirmed / binded_redirect 时含 bot_token, ilink_bot_id, baseurl。
         """
+        params = {"qrcode": qrcode_token}
+        if verify_code:
+            params["verify_code"] = verify_code
         resp = await client.get(
             self._url("/ilink/bot/get_qrcode_status"),
-            params={"qrcode": qrcode_token},
-            headers={"iLink-App-ClientVersion": "1"},
+            params=params,
+            headers=_qr_headers(),
             timeout=_TIMEOUT_QR_POLL,
         )
         resp.raise_for_status()
         return resp.json()  # type: ignore[no-any-return]
+
+    async def notify(self, client: httpx.AsyncClient, start: bool) -> bool:
+        """
+        账号生命周期通知（官方 v2.1.10）：start=True→notifystart，False→notifystop。
+
+        失败不抛异常，仅返回 False（不影响收发）。
+        """
+        path = "/ilink/bot/msg/notifystart" if start else "/ilink/bot/msg/notifystop"
+        try:
+            resp = await client.post(
+                self._url(path),
+                headers=_auth_headers(self.bot_token),
+                json={"base_info": _base_info()},
+                timeout=_TIMEOUT_DEFAULT,
+            )
+            _check_response(resp)
+            ret = resp.json().get("ret")
+            return ret in (0, None)
+        except Exception as e:
+            logger.debug("notify(%s) 失败: %s", "start" if start else "stop", e)
+            return False
