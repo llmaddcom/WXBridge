@@ -65,8 +65,19 @@ class WeixinAuth:
         logger.info("WeChat bot_token 已保存 | bot_id=%s", bot_id)
 
     async def clear_token(self) -> None:
-        """清除已存储的 token（登出）"""
-        await self._storage.delete(WEIXIN_BOT_TOKEN, WEIXIN_BOT_ID, WEIXIN_BASE_URL)
+        """清除已存储的 token 与登录流程状态（登出）
+
+        login_status 是无 TTL 写入的：若登出只删 token 三键，残留的 confirmed
+        会让 get_login_status 永远返回已登录，调用方无法重新发起扫码。
+        """
+        await self._storage.delete(
+            WEIXIN_BOT_TOKEN,
+            WEIXIN_BOT_ID,
+            WEIXIN_BASE_URL,
+            WEIXIN_LOGIN_STATUS,
+            WEIXIN_LOGIN_QR_TOKEN,
+            WEIXIN_LOGIN_QR_IMG,
+        )
         logger.info("WeChat bot_token 已清除")
 
     async def start_login(self) -> tuple[str, str]:

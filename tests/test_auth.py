@@ -51,6 +51,17 @@ async def test_clear_token(dict_storage: DictStorage) -> None:
     assert result is None
 
 
+async def test_clear_token_resets_login_status(dict_storage: DictStorage) -> None:
+    """登出后 login_status 不得残留 confirmed，否则无法重新扫码绑定。"""
+    auth = WeixinAuth(dict_storage)
+    await auth.save_token("tok", "bot_id", "https://url")
+    await dict_storage.set(WEIXIN_LOGIN_STATUS, "confirmed")
+    await auth.clear_token()
+
+    assert await auth.get_login_status() == "none"
+    assert await auth.get_pending_qrcode_img() is None
+
+
 async def test_get_login_status_default_none(dict_storage: DictStorage) -> None:
     auth = WeixinAuth(dict_storage)
     status = await auth.get_login_status()
