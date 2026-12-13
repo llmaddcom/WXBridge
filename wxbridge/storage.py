@@ -3,8 +3,9 @@ WXBridge 存储后端
 
 定义可插拔存储协议及两种实现：
 - DictStorage：纯内存，用于测试和演示（无外部依赖）
-- RedisStorage：生产环境，需安装 redis[asyncio]
+- RedisStorage：生产环境，需安装 redis
 """
+
 from __future__ import annotations
 
 import time
@@ -14,6 +15,10 @@ from typing import Protocol, runtime_checkable
 WEIXIN_BOT_TOKEN = "weixin:bot_token"
 WEIXIN_BOT_ID = "weixin:bot_id"
 WEIXIN_BASE_URL = "weixin:base_url"
+WEIXIN_OWNER_ID = "weixin:owner_id"
+WEIXIN_INBOX = "weixin:inbox"
+WEIXIN_LOGIN_ORIGIN = "weixin:login:origin"
+WEIXIN_LOGIN_PIN = "weixin:login:request_pin"
 WEIXIN_CURSOR = "weixin:cursor"
 WEIXIN_LOGIN_QR_TOKEN = "weixin:login:qrcode_token"
 WEIXIN_LOGIN_QR_IMG = "weixin:login:qrcode_img"
@@ -94,7 +99,7 @@ class RedisStorage:
     """
     Redis 存储后端（生产环境）。
 
-    需安装：pip install "wxbridge[redis]" 或 pip install redis[asyncio]
+    需安装：pip install "wxbridge[redis]" 或 pip install redis
     支持 key_prefix 实现多账号 Redis key 隔离，如 key_prefix="wxbridge:bot_a:"。
     """
 
@@ -103,8 +108,7 @@ class RedisStorage:
             import redis.asyncio as aioredis
         except ImportError as exc:
             raise ImportError(
-                "RedisStorage requires redis[asyncio]. "
-                "Install with: pip install 'wxbridge[redis]'"
+                "RedisStorage requires redis. Install with: pip install 'wxbridge[redis]'"
             ) from exc
         self._redis = aioredis.from_url(redis_url, decode_responses=True)
         self._prefix = key_prefix

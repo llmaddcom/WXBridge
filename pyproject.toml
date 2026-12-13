@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "wxbridge"
-version = "0.5.0"
+dynamic = ["version"]
 description = "Connect any AI product to WeChat personal accounts via Tencent iLink Bot API"
 readme = "README.md"
 license = "MIT"
@@ -15,30 +15,38 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-redis  = ["redis[asyncio]>=5.0"]
+redis  = ["redis>=5.0"]
 media  = ["cryptography>=42.0"]
-server = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "cryptography>=42.0"]
-full   = ["redis[asyncio]>=5.0", "cryptography>=42.0"]
+server = ["python-multipart>=0.0.20", "fastapi>=0.110", "uvicorn[standard]>=0.29", "cryptography>=42.0"]
+full   = ["redis>=5.0", "cryptography>=42.0"]
 dev = [
     "pytest>=8.0",
-    "pytest-asyncio>=0.23",
+    "pytest-asyncio>=0.24",
     "ruff>=0.4",
     "mypy>=1.10",
-    "redis[asyncio]>=5.0",
+    "redis>=5.0",
     "cryptography>=42.0",
     "fastapi>=0.110",
+    "python-multipart>=0.0.20",
     "uvicorn[standard]>=0.29",
 ]
 
 [project.urls]
-Homepage = "https://github.com/your-org/wxbridge"
-Issues = "https://github.com/your-org/wxbridge/issues"
+Homepage = "https://github.com/llmaddcom/WXBridge"
+Issues = "https://github.com/llmaddcom/WXBridge/issues"
+
+[tool.setuptools.dynamic]
+version = {attr = "wxbridge._version.__version__"}
+
+[tool.setuptools.package-data]
+wxbridge = ["py.typed"]
 
 [tool.setuptools.packages.find]
 include = ["wxbridge*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]

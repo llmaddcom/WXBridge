@@ -7,6 +7,7 @@ WXBridge 媒体加密工具
 依赖：cryptography（可选）。未安装时调用任何函数均抛 ImportError。
 安装：pip install 'wxbridge[media]' 或 pip install cryptography
 """
+
 from __future__ import annotations
 
 import base64
@@ -42,7 +43,7 @@ def aes_key_to_b64(key: bytes) -> str:
     即先将 16 字节密钥转为 32 字符 hex 字符串，再作为 UTF-8 字节 base64 编码。
     例：Buffer.from(aeskey.toString('hex')).toString('base64')
     """
-    return base64.b64encode(key.hex().encode('utf-8')).decode()
+    return base64.b64encode(key.hex().encode("utf-8")).decode()
 
 
 def aes_key_to_hex(key: bytes) -> str:
@@ -85,8 +86,8 @@ def aes_encrypt(data: bytes, key: bytes) -> bytes:
         加密后的字节（含 PKCS7 填充）
     """
     _require_cryptography()
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives import padding as sym_padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
     padder = sym_padding.PKCS7(128).padder()
     padded = padder.update(data) + padder.finalize()
@@ -108,8 +109,8 @@ def aes_decrypt(data: bytes, key: bytes) -> bytes:
         解密后的明文字节
     """
     _require_cryptography()
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives import padding as sym_padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
     cipher = Cipher(algorithms.AES(key), modes.ECB())  # noqa: S305
     decryptor = cipher.decryptor()

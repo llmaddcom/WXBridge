@@ -3,6 +3,7 @@ WXBridge AI 适配器接口
 
 开发者只需继承 AIAdapter 并实现 reply() 方法，即可接入 WXBridge。
 """
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -59,7 +60,7 @@ class AIAdapter(ABC):
 
     async def on_session_expired(self) -> None:
         """
-        iLink session 过期（errcode=-14）时调用（默认 no-op）。
+        长轮询返回登录失效（业务码 -14 或 HTTP 401）时调用，默认不执行操作。
 
         token 已失效，bridge 即将停止。可覆写以更新 DB 状态、清除缓存、
         通知用户重新扫码等。

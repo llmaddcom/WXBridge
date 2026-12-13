@@ -35,22 +35,29 @@ jobs:
         run: |
           python -I - <<'PY'
           import os
-          import tomllib
           from importlib.metadata import version
           from pathlib import Path
+          from runpy import run_path
 
           import wxbridge
 
-          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
-          expected = project["version"]
+          expected = run_path("wxbridge/_version.py")["__version__"]
           if version("wxbridge") != expected or wxbridge.__version__ != expected:
-              raise SystemExit("Version mismatch between pyproject.toml, wheel and wxbridge/__init__.py")
+              raise SystemExit("Version mismatch between source, wheel metadata and installed module")
+          files = {f"wxbridge-{expected}-py3-none-any.whl", f"wxbridge-{expected}.tar.gz"}
+          if {p.name for p in Path("dist").iterdir()} != files:
+              raise SystemExit("Unexpected distributions or version mismatch")
           if os.environ["GITHUB_EVENT_NAME"] == "release" and os.environ["GITHUB_REF_NAME"] != f"v{expected}":
               raise SystemExit(f"Expected release tag v{expected}")
           print(f"Verified wxbridge {expected}")
           PY
-      - name: Run tests
-        run: python -m pytest -q
+      - name: Test installed wheel outside the source tree
+        run: |
+          python -m pip check
+          mkdir "$RUNNER_TEMP/check-wheel"
+          cp -r tests examples pyproject.toml "$RUNNER_TEMP/check-wheel/"
+          cd "$RUNNER_TEMP/check-wheel"
+          python -B -m pytest -q -W error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: distributions

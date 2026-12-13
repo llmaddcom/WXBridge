@@ -8,8 +8,10 @@ Echo 适配器示例
     # 先确保 Redis 已运行，并完成微信扫码登录
     python examples/echo_adapter.py
 """
+
 import asyncio
 import logging
+from getpass import getpass
 
 from wxbridge import AIAdapter, WeixinBridge, WeixinMessage
 
@@ -29,29 +31,23 @@ async def main() -> None:
         redis_url="redis://localhost",
     )
 
-    # 如果尚未登录，先发起登录流程
-    token_info = await bridge.auth.load_token()
-    if not token_info:
-        print("尚未登录，正在申请二维码...")
-        qrcode_token, qrcode_img = await bridge.auth.start_login()
-        print(f"请扫描二维码（token={qrcode_token}）")
-        print(f"二维码图片数据（前 100 字符）: {qrcode_img[:100]}")
+    if not await bridge.auth.load_token():
+        _, qr = await bridge.auth.start_login()
+        print("请在本机打开以下二维码并扫码登录")
+        print(qr)
         status = await bridge.auth.poll_login()
+        while status == "need_verifycode":
+            pin = await asyncio.to_thread(getpass, "请输入手机微信显示的 PIN ")
+            status = await bridge.auth.poll_login(verify_code=pin)
         if status != "confirmed":
-            print(f"登录失败: {status}")
+            print(f"登录未完成，状态为 {status}")
             return
-        print("登录成功！")
 
     await bridge.start()
-    print("WXBridge Echo 已启动，按 Ctrl+C 停止")
-
     try:
-        await asyncio.Event().wait()
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        pass
+        await bridge.wait()
     finally:
         await bridge.stop()
-        print("已停止")
 
 
 if __name__ == "__main__":
