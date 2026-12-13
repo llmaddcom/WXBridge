@@ -1,22 +1,16 @@
-name: Publish WXBridge
+name: Publish wxbridge to PyPI
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "要发布的版本号（例如 0.6.0）"
-        required: true
-        type: string
+  release:
+    types: [published]
+  workflow_dispatch:  # Build and test only. Never upload to PyPI.
 
 permissions: {}
 
-concurrency:
-  group: wxbridge-pypi
-  cancel-in-progress: false
-
 jobs:
   build:
-    if: github.repository == 'llmaddcom/WXBridge' && github.ref == 'refs/heads/main'
+    name: Build and test distributions
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -28,25 +22,37 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Build and validate both distributions
-        env:
-          VERSION: ${{ inputs.version }}
+      - name: Build and check the wheel and source archive
         run: |
           python -m pip install build twine
           python -m build
           python -m twine check --strict dist/*
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          version = os.environ["VERSION"]
-          expected = {f"wxbridge-{version}.tar.gz", f"wxbridge-{version}-py3-none-any.whl"}
-          if {p.name for p in Path("dist").iterdir()} != expected:
-              raise SystemExit("构建产物与指定版本不一致，停止发布")
-          PY
-      - name: Test the installed wheel outside the source tree
+      - name: Install the built wheel with test dependencies
         run: |
-          wheel=(dist/*.whl)
-          python -m pip install "${wheel[0]}[dev]"
+          wheels=(dist/*.whl)
+          python -m pip install "${wheels[0]}[dev]"
+      - name: Check package version and release tag
+        run: |
+          python -I - <<'PY'
+          import os
+          from importlib.metadata import version
+          from pathlib import Path
+          from runpy import run_path
+
+          import wxbridge
+
+          expected = run_path("wxbridge/_version.py")["__version__"]
+          if version("wxbridge") != expected or wxbridge.__version__ != expected:
+              raise SystemExit("Version mismatch between source, wheel metadata and installed module")
+          files = {f"wxbridge-{expected}-py3-none-any.whl", f"wxbridge-{expected}.tar.gz"}
+          if {p.name for p in Path("dist").iterdir()} != files:
+              raise SystemExit("Unexpected distributions or version mismatch")
+          if os.environ["GITHUB_EVENT_NAME"] == "release" and os.environ["GITHUB_REF_NAME"] != f"v{expected}":
+              raise SystemExit(f"Expected release tag v{expected}")
+          print(f"Verified wxbridge {expected}")
+          PY
+      - name: Test installed wheel outside the source tree
+        run: |
           python -m pip check
           mkdir "$RUNNER_TEMP/check-wheel"
           cp -r tests examples pyproject.toml "$RUNNER_TEMP/check-wheel/"
@@ -60,7 +66,9 @@ jobs:
           retention-days: 7
 
   publish:
+    name: Publish to PyPI
     needs: build
+    if: github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
