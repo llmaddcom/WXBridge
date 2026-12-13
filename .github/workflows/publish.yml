@@ -1,0 +1,76 @@
+name: Publish WXBridge
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要发布的版本号（例如 0.6.0）"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: wxbridge-pypi
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'llmaddcom/WXBridge' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build and validate both distributions
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          version = os.environ["VERSION"]
+          expected = {f"wxbridge-{version}.tar.gz", f"wxbridge-{version}-py3-none-any.whl"}
+          if {p.name for p in Path("dist").iterdir()} != expected:
+              raise SystemExit("构建产物与指定版本不一致，停止发布")
+          PY
+      - name: Test the installed wheel outside the source tree
+        run: |
+          wheel=(dist/*.whl)
+          python -m pip install "${wheel[0]}[dev]"
+          python -m pip check
+          mkdir "$RUNNER_TEMP/check-wheel"
+          cp -r tests examples pyproject.toml "$RUNNER_TEMP/check-wheel/"
+          cd "$RUNNER_TEMP/check-wheel"
+          python -B -m pytest -q -W error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/wxbridge/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
