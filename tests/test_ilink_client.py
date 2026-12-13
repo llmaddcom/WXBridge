@@ -1,12 +1,13 @@
 """
 测试 ilink_client.py：使用 mock httpx 响应测试 HTTP 层
 """
+
 import json
 
 import httpx
 import pytest
 
-from wxbridge.ilink_client import ILinkClient, ILINK_BASE_URL
+from wxbridge.ilink_client import ILinkClient
 
 
 def _make_transport(responses: list[dict]) -> httpx.MockTransport:
@@ -151,11 +152,16 @@ async def test_poll_qrcode_status_confirmed() -> None:
 # v2.4.6 协议升级回归测试
 # ----------------------------------------------------------------
 
-def _capture_transport(captured: list[httpx.Request], json_body: dict | None = None) -> httpx.MockTransport:
+
+def _capture_transport(
+    captured: list[httpx.Request], json_body: dict | None = None
+) -> httpx.MockTransport:
     """记录收到的请求，返回固定响应"""
+
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
         return httpx.Response(status_code=200, json=json_body or {"ret": 0})
+
     return httpx.MockTransport(handler)
 
 
@@ -168,8 +174,8 @@ async def test_headers_carry_app_id_and_client_version() -> None:
         await ilink.getupdates(client, "")
     req = captured[0]
     assert req.headers["iLink-App-Id"] == "bot"
-    # 2.4.6 → (2<<16)|(4<<8)|6 = 132102
-    assert req.headers["iLink-App-ClientVersion"] == "132102"
+    # 2.4.10 → (2<<16)|(4<<8)|10 = 132106
+    assert req.headers["iLink-App-ClientVersion"] == "132106"
 
 
 async def test_base_info_has_bot_agent_and_version() -> None:
@@ -179,8 +185,8 @@ async def test_base_info_has_bot_agent_and_version() -> None:
         ilink = ILinkClient(bot_token="tok")
         await ilink.getupdates(client, "")
     body = json.loads(captured[0].content)
-    assert body["base_info"]["channel_version"] == "2.4.6"
-    assert body["base_info"]["bot_agent"] == "OpenClaw"
+    assert body["base_info"]["channel_version"] == "2.4.10"
+    assert body["base_info"]["bot_agent"] == "WXBridge/0.6.0"
 
 
 async def test_sendtyping_uses_ilink_user_id() -> None:
@@ -219,7 +225,8 @@ async def test_sendmessage_ret_nonzero_is_failure() -> None:
 async def test_download_media_prefers_full_url() -> None:
     """提供 full_url 时应直接用它下载，不走 CDN 拼接（v2.3.x+）"""
     pytest.importorskip("cryptography")
-    from wxbridge.media import aes_encrypt, generate_aes_key, aes_key_to_b64
+    from wxbridge.media import aes_encrypt, aes_key_to_b64, generate_aes_key
+
     key = generate_aes_key()
     ciphertext = aes_encrypt(b"hello-media", key)
     captured: list[httpx.Request] = []
@@ -231,7 +238,9 @@ async def test_download_media_prefers_full_url() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         ilink = ILinkClient(bot_token="tok")
         data = await ilink.download_media(
-            client, "ignored", aes_key_to_b64(key),
+            client,
+            "ignored",
+            aes_key_to_b64(key),
             full_url="https://direct.example.com/dl?x=1",
         )
     assert data == b"hello-media"

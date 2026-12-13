@@ -1,6 +1,7 @@
 """
 测试共享 fixtures
 """
+
 import pytest
 
 from wxbridge import AIAdapter, DictStorage, WeixinMessage
@@ -55,3 +56,16 @@ def make_message(
         context_token=context_token,
         items=items,
     )
+
+
+@pytest.fixture(autouse=True)
+def offline_http(monkeypatch):
+    """历史用例只替换了轮询，禁止模拟凭证触达真实生命周期接口。"""
+    import httpx
+
+    async def offline(self, request):
+        if request.url.path in ("/ilink/bot/msg/notifystart", "/ilink/bot/msg/notifystop"):
+            return httpx.Response(200, json={"ret": 0})
+        pytest.fail(f"未设置模拟响应的请求 {request.method} {request.url.path}")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", offline)

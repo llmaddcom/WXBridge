@@ -7,13 +7,15 @@ WXBridge 媒体适配器示例
   3. 混合文本 + 媒体回复
 
 运行前提：
-  pip install 'wxbridge[media]'   # 安装 cryptography 依赖
+  pip install 'wxbridge[full]'   # 安装 cryptography 依赖
   # 确保 Redis 可用，并已完成微信扫码登录
 """
+
 from __future__ import annotations
 
 import asyncio
 import logging
+from getpass import getpass
 
 from wxbridge import AIAdapter, Reply, WeixinBridge, WeixinMessage, configure_logging
 from wxbridge.models import AdapterReply
@@ -55,33 +57,30 @@ class ImageEchoAdapter(AIAdapter):
 
 
 async def main() -> None:
-    configure_logging(logging.DEBUG)
+    configure_logging(logging.INFO)
 
     bridge = WeixinBridge(
         adapter=ImageEchoAdapter(),
         redis_url="redis://localhost",
-        auto_download_media=True,   # 自动下载入站媒体
+        auto_download_media=True,  # 自动下载入站媒体
     )
 
-    # 发起登录（首次运行需扫码）
-    qrcode_token, qrcode_img = await bridge.auth.start_login()
-    print(f"请扫描二维码登录（token: {qrcode_token[:8]}...）")
-    # qrcode_img 是 base64 编码的 PNG，可保存或渲染到终端
+    if not await bridge.auth.load_token():
+        _, qr = await bridge.auth.start_login()
+        print("请在本机打开以下二维码并扫码登录")
+        print(qr)
+        status = await bridge.auth.poll_login()
+        while status == "need_verifycode":
+            pin = await asyncio.to_thread(getpass, "请输入手机微信显示的 PIN ")
+            status = await bridge.auth.poll_login(verify_code=pin)
+        if status != "confirmed":
+            print(f"登录未完成，状态为 {status}")
+            return
 
-    status = await bridge.auth.poll_login()
-    if status != "confirmed":
-        print(f"登录失败：{status}")
-        return
-
-    print("登录成功！启动消息桥接...")
     await bridge.start()
-
     try:
-        # 持续运行直到手动中断
-        while True:
-            await asyncio.sleep(1)
-    except KeyboardInterrupt:
-        print("\n停止中...")
+        await bridge.wait()
+    finally:
         await bridge.stop()
 
 

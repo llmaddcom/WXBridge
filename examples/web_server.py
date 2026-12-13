@@ -10,7 +10,7 @@ WXBridge 调试 Web Server
   - Echo 模式（可切换）：自动将用户消息原样回显
 
 依赖（在项目根目录执行）：
-  pip install 'wxbridge[media]' fastapi uvicorn
+  pip install 'wxbridge[server]'
 
 启动（默认使用内存存储，无需 Redis）：
   python examples/web_server.py
@@ -21,6 +21,7 @@ WXBridge 调试 Web Server
 指定端口：
   PORT=8080 python examples/web_server.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -30,18 +31,26 @@ import logging
 import os
 import uuid
 from collections import deque
-from typing import Any, AsyncGenerator
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
-from wxbridge import AIAdapter, Reply, WeixinBridge, WeixinMessage, configure_logging
+from wxbridge import (
+    AIAdapter,
+    ILinkHTTPError,
+    Reply,
+    WeixinBridge,
+    WeixinMessage,
+    configure_logging,
+)
 from wxbridge.ilink_client import MEDIA_TYPE_MAP, ILinkClient, upload_media
 from wxbridge.storage import DictStorage, RedisStorage
 
-configure_logging()
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGES = 500  # 内存中保留最近 N 条消息
@@ -51,6 +60,7 @@ MAX_MESSAGES = 500  # 内存中保留最近 N 条消息
 # 消息存储
 # ──────────────────────────────────────────────────────────────────────────────
 
+
 class MessageLog:
     """线程安全的消息日志（asyncio）"""
 
@@ -59,6 +69,11 @@ class MessageLog:
         self._subscribers: list[asyncio.Queue[dict[str, Any]]] = []
         # 每个用户最新的 context_token（用于主动回复）
         self.user_context: dict[str, str] = {}
+
+    def clear(self) -> None:
+        """退出或切换绑定时丢弃上个账号的消息和回信地址。"""
+        self._messages.clear()
+        self.user_context.clear()
 
     def add(self, entry: dict[str, Any]) -> None:
         self._messages.append(entry)
@@ -83,6 +98,7 @@ class MessageLog:
 # ──────────────────────────────────────────────────────────────────────────────
 # 适配器
 # ──────────────────────────────────────────────────────────────────────────────
+
 
 class WebServerAdapter(AIAdapter):
     """
@@ -113,14 +129,16 @@ class WebServerAdapter(AIAdapter):
                 e["filename"] = item.filename
             items_log.append(e)
 
-        self._log.add({
-            "id": str(uuid.uuid4()),
-            "direction": "in",
-            "from_user_id": message.from_user_id,
-            "text": message.text,
-            "items": items_log,
-            "ts": message.create_time_ms,
-        })
+        self._log.add(
+            {
+                "id": str(uuid.uuid4()),
+                "direction": "in",
+                "from_user_id": message.from_user_id,
+                "text": message.text,
+                "items": items_log,
+                "ts": message.create_time_ms,
+            }
+        )
 
         if not self.echo_mode:
             return ""
@@ -149,6 +167,7 @@ class WebServerAdapter(AIAdapter):
 # FastAPI 应用工厂
 # ──────────────────────────────────────────────────────────────────────────────
 
+
 def create_app(
     redis_url: str | None = None,
     echo_mode: bool = True,
@@ -168,46 +187,77 @@ def create_app(
         adapter=adapter,
         storage=storage,
         auto_download_media=True,
+        require_owner=True,
     )
 
-    app = FastAPI(title="WXBridge 调试面板", docs_url=None, redoc_url=None)
+    login_task: asyncio.Task[None] | None = None
+    login_lock = asyncio.Lock()
 
-    # ── 生命周期 ─────────────────────────────────────────────────────────────
+    async def _cancel_login() -> None:
+        nonlocal login_task
+        if login_task is not None:
+            login_task.cancel()
+            await asyncio.gather(login_task, return_exceptions=True)
+            login_task = None
 
-    @app.on_event("startup")
-    async def _startup() -> None:
-        token_info = await bridge.auth.load_token()
-        if token_info:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+        if await bridge.auth.load_token() and await bridge.auth.get_owner_id():
             await bridge.start()
-            logger.info("检测到已有 token，bridge 已自动启动")
-        else:
-            logger.info("未找到 token，请访问 http://localhost:8000 扫码登录")
+        try:
+            yield
+        finally:
+            await _cancel_login()
+            await bridge.stop()
+            await storage.close()
 
-    @app.on_event("shutdown")
-    async def _shutdown() -> None:
-        await bridge.stop()
+    app = FastAPI(title="WXBridge 调试面板", docs_url=None, redoc_url=None, lifespan=lifespan)
 
-    # ── 登录 ─────────────────────────────────────────────────────────────────
+    async def _poll_and_start(pin: str = "") -> None:
+        try:
+            result = await bridge.auth.poll_login(verify_code=pin)
+        except (ValueError, RuntimeError, httpx.HTTPError, ILinkHTTPError) as exc:
+            logger.warning("扫码状态更新失败 error=%s", type(exc).__name__)
+            return
+        if result == "confirmed" and await bridge.auth.get_owner_id():
+            await bridge.start()
 
     @app.post("/api/login/start")
     async def login_start() -> dict[str, str]:
-        """发起扫码登录，返回二维码图片与二维码 token"""
-        token, img = await bridge.auth.start_login()
-        asyncio.create_task(_poll_and_start(bridge), name="weixin_poll_login")
-        img_b64 = img if isinstance(img, str) else base64.b64encode(img).decode()
-        return {"status": "pending", "qrcode_img": img_b64, "qrcode_token": token}
+        """发起扫码登录，关闭旧轮询，避免迟到结果覆盖新绑定。"""
+        nonlocal login_task
+        async with login_lock:
+            await _cancel_login()
+            await bridge.stop()
+            msg_log.clear()
+            token, img = await bridge.auth.start_login()
+            login_task = asyncio.create_task(_poll_and_start(), name="weixin_poll_login")
+            return {"status": "pending", "qrcode_img": img, "qrcode_token": token}
 
-    async def _poll_and_start(b: WeixinBridge) -> None:
-        result = await b.auth.poll_login()
-        if result == "confirmed":
-            await b.start()
-            logger.info("扫码登录成功，bridge 已启动")
-        else:
-            logger.warning("扫码登录失败：%s", result)
+    @app.post("/api/login/pin")
+    async def login_pin(pin: str = Form(...)) -> dict[str, str]:
+        """通过请求体提交 PIN，保留前导零。"""
+        nonlocal login_task
+        if not pin.isascii() or not pin.isdigit() or len(pin) > 32:
+            raise HTTPException(422, "请输入手机微信显示的数字")
+        async with login_lock:
+            if (
+                login_task and not login_task.done()
+            ) or await bridge.auth.get_login_status() != "need_verifycode":
+                raise HTTPException(409, "当前没有等待验证的二维码，请刷新")
+            login_task = asyncio.create_task(_poll_and_start(pin), name="weixin_poll_login")
+            return {"status": "pending"}
 
     @app.get("/api/login/status")
     async def login_status() -> dict[str, str]:
         status = await bridge.auth.get_login_status()
+        if status == "confirmed" and not await bridge.auth.get_owner_id():
+            return {"status": "failed"}
+        if status == "pending":
+            return {
+                "status": status,
+                "qrcode_img": await bridge.auth.get_pending_qrcode_img() or "",
+            }
         return {"status": status}
 
     @app.get("/api/login/qrcode")
@@ -216,14 +266,19 @@ def create_app(
         img = await bridge.auth.get_pending_qrcode_img()
         if not img:
             raise HTTPException(404, "暂无二维码，请先 POST /api/login/start")
-        img_bytes = base64.b64decode(img) if isinstance(img, str) else img
+        if img.startswith("https://"):
+            return Response(content=img, media_type="text/plain")
+        img_bytes = base64.b64decode(img.removeprefix("data:image/png;base64,"))
         return Response(content=img_bytes, media_type="image/png")
 
     @app.post("/api/logout")
     async def logout() -> dict[str, str]:
-        await bridge.stop()
-        await bridge.auth.clear_token()
-        return {"status": "ok"}
+        async with login_lock:
+            await _cancel_login()
+            await bridge.stop()
+            await bridge.auth.clear_token()
+            msg_log.clear()
+            return {"status": "ok"}
 
     # ── Bridge 控制 ───────────────────────────────────────────────────────────
 
@@ -232,7 +287,7 @@ def create_app(
         return {
             "running": bridge.is_running,
             "healthy": await bridge.is_healthy(),
-            "login_status": await bridge.auth.get_login_status(),
+            "login_status": (await login_status())["status"],
             "echo_mode": adapter.echo_mode,
             "storage": "redis" if redis_url else "memory",
         }
@@ -295,6 +350,8 @@ def create_app(
         if not token_info:
             raise HTTPException(403, "尚未登录微信，请先扫码")
         bot_token, _, base_url = token_info
+        if to_user_id != await bridge.auth.get_owner_id():
+            raise HTTPException(403, "只能回复当前扫码人")
         ctx = msg_log.user_context.get(to_user_id)
         if not ctx:
             raise HTTPException(
@@ -312,14 +369,16 @@ def create_app(
         ilink, ctx = await _require_ilink(to_user_id)
         async with httpx.AsyncClient() as client:
             ok = await ilink.sendmessage(client, to_user_id, ctx, text)
-        msg_log.add({
-            "id": str(uuid.uuid4()),
-            "direction": "out",
-            "to_user_id": to_user_id,
-            "text": text,
-            "items": [{"type": 1, "text": text}],
-            "ts": 0,
-        })
+        msg_log.add(
+            {
+                "id": str(uuid.uuid4()),
+                "direction": "out",
+                "to_user_id": to_user_id,
+                "text": text,
+                "items": [{"type": 1, "text": text}],
+                "ts": 0,
+            }
+        )
         return {"ok": ok}
 
     @app.post("/api/send/media")
@@ -335,19 +394,25 @@ def create_app(
 
         async with httpx.AsyncClient() as client:
             item_dict = await upload_media(
-                ilink, client, data, media_type_int,
-                filename=file.filename or "", to_user_id=to_user_id,
+                ilink,
+                client,
+                data,
+                media_type_int,
+                filename=file.filename or "",
+                to_user_id=to_user_id,
             )
             ok = await ilink.sendmessage_items(client, to_user_id, ctx, [item_dict])
 
-        msg_log.add({
-            "id": str(uuid.uuid4()),
-            "direction": "out",
-            "to_user_id": to_user_id,
-            "text": None,
-            "items": [{"type": media_type_int, "filename": file.filename, "size": len(data)}],
-            "ts": 0,
-        })
+        msg_log.add(
+            {
+                "id": str(uuid.uuid4()),
+                "direction": "out",
+                "to_user_id": to_user_id,
+                "text": None,
+                "items": [{"type": media_type_int, "filename": file.filename, "size": len(data)}],
+                "ts": 0,
+            }
+        )
         return {"ok": ok}
 
     # ── 用户列表 ─────────────────────────────────────────────────────────────
@@ -383,7 +448,8 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 header { background: #07c160; color: #fff; padding: 12px 20px;
          display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
 header h1 { font-size: 18px; }
-.badge { font-size: 11px; background: rgba(255,255,255,.25); padding: 2px 8px; border-radius: 10px; }
+.badge { font-size: 11px; background: rgba(255,255,255,.25);
+    padding: 2px 8px; border-radius: 10px; }
 .main { display: flex; flex: 1; overflow: hidden; }
 
 /* ── 左侧面板 ── */
@@ -424,19 +490,23 @@ btn, .btn { display: inline-block; padding: 7px 14px; border-radius: 6px; border
 /* ── 右侧对话区 ── */
 .chat-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .chat-header { padding: 12px 20px; background: #fff; border-bottom: 1px solid #e8e8e8;
-               font-size: 14px; font-weight: 600; flex-shrink: 0; display: flex; align-items: center; gap: 8px; }
-.chat-log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+               font-size: 14px; font-weight: 600;
+    flex-shrink: 0; display: flex; align-items: center; gap: 8px; }
+.chat-log { flex: 1; overflow-y: auto; padding: 16px;
+    display: flex; flex-direction: column; gap: 10px; }
 
 /* 消息气泡 */
 .msg { max-width: 70%; }
 .msg.in  { align-self: flex-start; }
 .msg.out { align-self: flex-end; }
-.bubble { padding: 10px 14px; border-radius: 12px; font-size: 14px; line-height: 1.5; word-break: break-word; }
+.bubble { padding: 10px 14px; border-radius: 12px;
+    font-size: 14px; line-height: 1.5; word-break: break-word; }
 .msg.in  .bubble { background: #fff; border: 1px solid #e8e8e8; border-top-left-radius: 2px; }
 .msg.out .bubble { background: #07c160; color: #fff; border-top-right-radius: 2px; }
 .msg-meta { font-size: 11px; color: #aaa; margin-top: 3px; }
 .msg.out .msg-meta { text-align: right; }
-.msg-img { max-width: 200px; max-height: 200px; border-radius: 8px; cursor: pointer; display: block; margin-top: 4px; }
+.msg-img { max-width: 200px; max-height: 200px;
+    border-radius: 8px; cursor: pointer; display: block; margin-top: 4px; }
 .msg-file { display: flex; align-items: center; gap: 8px; background: rgba(0,0,0,.06);
             padding: 8px 12px; border-radius: 8px; font-size: 13px; }
 .file-icon { font-size: 22px; }
@@ -460,7 +530,8 @@ btn, .btn { display: inline-block; padding: 7px 14px; border-radius: 6px; border
 .toggle-wrap { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .toggle { position: relative; display: inline-block; width: 36px; height: 20px; }
 .toggle input { opacity: 0; width: 0; height: 0; }
-.slider { position: absolute; inset: 0; background: #ccc; border-radius: 10px; cursor: pointer; transition: .2s; }
+.slider { position: absolute; inset: 0; background: #ccc;
+    border-radius: 10px; cursor: pointer; transition: .2s; }
 .slider:before { content: ""; position: absolute; width: 14px; height: 14px;
                   left: 3px; bottom: 3px; background: #fff; border-radius: 50%; transition: .2s; }
 input:checked + .slider { background: #07c160; }
@@ -493,10 +564,16 @@ input:checked + .slider:before { transform: translateX(16px); }
       <h3>微信登录</h3>
       <div id="qr-wrap" style="display:none">
         <p style="margin-top:8px;font-size:12px;color:#888">请点击链接并扫码登录</p>
+        <img id="qr-image" alt="微信登录二维码" style="display:none;max-width:100%">
         <p id="qr-link-wrap" style="margin-top:6px;font-size:12px;display:none">
           原链接：<a id="qr-link" href="#" target="_blank" rel="noopener noreferrer"></a>
         </p>
       </div>
+      <form id="pin-form" style="display:none" onsubmit="return submitPin(event)">
+        <input id="pin" type="password" inputmode="numeric" maxlength="32" required
+               autocomplete="one-time-code" placeholder="手机微信显示的 PIN">
+        <button class="btn btn-primary" type="submit">验证</button>
+      </form>
       <div id="login-status" style="font-size:13px;margin-bottom:10px">
         <span class="status-dot dot-off"></span>检查中...
       </div>
@@ -547,7 +624,8 @@ input:checked + .slider:before { transform: translateX(16px); }
       <div class="send-actions">
         <label class="file-label" for="file-input">📎 选择文件</label>
         <input type="file" id="file-input" onchange="onFileSelected(this)">
-        <span id="file-name" style="font-size:12px;color:#888;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+        <span id="file-name" style="font-size:12px;color:#888;max-width:120px;
+              overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
         <select id="media-type">
           <option value="file">文件</option>
           <option value="image">图片</option>
@@ -565,7 +643,7 @@ input:checked + .slider:before { transform: translateX(16px); }
 // ── 状态 ──────────────────────────────────────────────────────────────────────
 let activeUser = null;
 const allMessages = [];    // {id, direction, from_user_id/to_user_id, text, items, ts}
-const userMessages = {};   // userId → [msg, ...]
+const userMessages = Object.create(null);   // userId → [msg, ...]
 
 // ── SSE ───────────────────────────────────────────────────────────────────────
 function startSSE() {
@@ -582,7 +660,7 @@ function startSSE() {
     refreshUserList();
     if (uid === activeUser) appendMessage(msg);
   };
-  es.onerror = () => setTimeout(startSSE, 3000);
+  // EventSource 在连接中断后自动重连。
 }
 
 // ── 状态轮询 ─────────────────────────────────────────────────────────────────
@@ -609,51 +687,62 @@ async function pollStatus() {
 
     const ls = r.login_status;
     const dotCls = ls === 'confirmed' ? 'dot-ok' : ls === 'pending' ? 'dot-warn' : 'dot-err';
-    const labelMap = { confirmed: '已登录', pending: '等待扫码', failed: '登录失败', none: '未登录' };
-    loginEl.innerHTML = `<span class="status-dot ${dotCls}"></span>${labelMap[ls] || ls}`;
+    const labelMap = {
+      confirmed: '已登录', pending: '等待扫码', need_verifycode: '请提交手机上的 PIN',
+      failed: '登录失败', none: '未登录'
+    };
+    loginEl.innerHTML = `<span class="status-dot ${dotCls}"></span>${labelMap[ls] || '未知状态'}`;
 
-    if (ls === 'confirmed') {
-      document.getElementById('qr-wrap').style.display = 'none';
+    document.getElementById('pin-form').style.display = ls === 'need_verifycode' ? 'block' : 'none';
+    if (ls === 'pending') {
+      const login = await fetch('/api/login/status').then(r => r.json());
+      showQr(login.qrcode_img || '');
+    } else {
+      showQr('');
     }
   } catch (_) {}
 }
 
 // ── 登录 ─────────────────────────────────────────────────────────────────────
-async function startLogin() {
-  const r = await fetch('/api/login/start', {method:'POST'}).then(r => r.json());
-  const qr = (r.qrcode_img || '').trim();
-  const linkWrap = document.getElementById('qr-link-wrap');
-  const linkEl = document.getElementById('qr-link');
-  if (qr.startsWith('http://') || qr.startsWith('https://')) {
-    linkEl.href = qr;
-    linkEl.textContent = qr;
-    linkWrap.style.display = 'block';
-  } else if (r.qrcode_token) {
-    // 二维码图片不是 URL 时，展示 token 作为兜底原始信息
-    linkEl.removeAttribute('href');
-    linkEl.textContent = r.qrcode_token;
-    linkWrap.style.display = 'block';
+function showQr(qr) {
+  const link = document.getElementById('qr-link');
+  const img = document.getElementById('qr-image');
+  const url = qr.startsWith('https://');
+  document.getElementById('qr-wrap').style.display = qr ? 'block' : 'none';
+  document.getElementById('qr-link-wrap').style.display = url ? 'block' : 'none';
+  link.href = url ? qr : '#';
+  link.textContent = url ? qr : '';
+  img.style.display = qr && !url ? 'block' : 'none';
+  if (qr && !url) {
+    const prefix = 'data:image/png;base64,';
+    img.src = qr.startsWith(prefix) ? qr : prefix + qr;
   } else {
-    linkWrap.style.display = 'none';
+    img.removeAttribute('src');
   }
+}
 
-  document.getElementById('qr-wrap').style.display = 'block';
-  // 轮询直到 confirmed
-  const t = setInterval(async () => {
-    const s = await fetch('/api/login/status').then(r => r.json());
-    if (s.status === 'confirmed' || s.status === 'failed') {
-      clearInterval(t);
-      document.getElementById('qr-wrap').style.display = 'none';
-      linkWrap.style.display = 'none';
-      pollStatus();
-    }
-  }, 2000);
+async function startLogin() {
+  const response = await fetch('/api/login/start', {method:'POST'});
+  if (!response.ok) return alert('获取二维码失败，请稍后重试');
+  // 清理上个账号的联系人、聊天记录和文件选择，重新读取当前登录状态。
+  location.reload();
+}
+
+async function submitPin(event) {
+  event.preventDefault();
+  const field = document.getElementById('pin');
+  const body = new URLSearchParams({pin: field.value});
+  field.value = '';
+  const r = await fetch('/api/login/pin', {method:'POST', body});
+  if (!r.ok) alert('验证码未提交，请核对登录状态和手机上的数字');
+  pollStatus();
 }
 
 async function doLogout() {
   if (!confirm('确认退出登录？')) return;
-  await fetch('/api/logout', {method:'POST'});
-  pollStatus();
+  const r = await fetch('/api/logout', {method:'POST'});
+  if (!r.ok) return alert('退出失败，请重试');
+  location.reload();
 }
 
 // ── Bridge ───────────────────────────────────────────────────────────────────
@@ -675,12 +764,13 @@ function refreshUserList() {
   const uids = Object.keys(userMessages);
   const el = document.getElementById('user-list');
   if (!uids.length) return;
-  el.innerHTML = uids.map(uid => {
+  el.innerHTML = uids.map((uid, index) => {
     const msgs = userMessages[uid];
     const last = msgs[msgs.length - 1];
     const preview = last.text ? last.text.slice(0, 20) : '[媒体]';
-    return `<div class="user-item ${uid===activeUser?'active':''}" onclick="selectUser('${uid}')">
-      <div style="font-weight:600;font-size:13px">${uid.slice(-8)}</div>
+    return `<div class="user-item ${uid===activeUser?'active':''}"
+          onclick="selectUser(Object.keys(userMessages)[${index}])">
+      <div style="font-weight:600;font-size:13px">${escHtml(uid.slice(-8))}</div>
       <div style="font-size:11px;color:#888;margin-top:2px">${escHtml(preview)}</div>
     </div>`;
   }).join('');
@@ -712,7 +802,7 @@ function appendMessage(msg, scroll=true) {
 
   const ts = msg.ts ? new Date(msg.ts).toLocaleTimeString() : '';
   const meta = msg.direction === 'in'
-    ? `${uid.slice(-8)} · ${ts}`
+    ? `${escHtml(uid.slice(-8))} · ${ts}`
     : `我 · ${ts}`;
 
   let content = '';
@@ -730,7 +820,8 @@ function appendMessage(msg, scroll=true) {
           content += `<div class="bubble">
             <div class="msg-file">
               <span class="file-icon">${item.type===5?'🎬':'📄'}</span>
-              <div><div style="font-weight:600">${escHtml(fname)}</div><div style="font-size:11px;color:#aaa">${size}</div></div>
+              <div><div style="font-weight:600">${escHtml(fname)}</div>
+                <div style="font-size:11px;color:#aaa">${size}</div></div>
             </div></div>`;
         }
       } else if (item.filename || item.size) {
@@ -739,7 +830,8 @@ function appendMessage(msg, scroll=true) {
         content += `<div class="bubble">
           <div class="msg-file">
             <span class="file-icon">📄</span>
-            <div><div style="font-weight:600">${escHtml(fname)}</div><div style="font-size:11px;color:#aaa">${size}</div></div>
+            <div><div style="font-weight:600">${escHtml(fname)}</div>
+                <div style="font-size:11px;color:#aaa">${size}</div></div>
           </div></div>`;
       }
     }
@@ -824,7 +916,8 @@ setInterval(pollStatus, 5000);
 if __name__ == "__main__":
     redis_url = os.getenv("REDIS_URL")  # 不设则使用内存存储
     echo_mode = os.getenv("ECHO_MODE", "1").lower() not in ("0", "false", "no")
-    host = os.getenv("HOST", "0.0.0.0")
+    configure_logging()
+    host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "8000"))
 
     app = create_app(redis_url=redis_url, echo_mode=echo_mode)

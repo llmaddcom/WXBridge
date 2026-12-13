@@ -1,468 +1,389 @@
-"""
-微信 iLink Bot 消息桥接服务
+"""微信长轮询、持久收件、适配器调用及定向回复。"""
 
-职责：维护长轮询循环，将微信用户消息路由至 AIAdapter，再把回复通过 sendmessage 发回微信。
-
-工作流程：
-  1. 加载存储中的 bot_token（未登录时等待）
-  2. 循环调用 getupdates（长轮询）
-  3. 收到用户消息（message_type=1）→ asyncio.create_task(_handle_message)
-  4. _handle_message：
-       - 若 auto_download_media=True，先下载媒体到 item.media_bytes
-       - 调用 adapter.reply()
-       - 按序发送每个 ReplyItem（文本/媒体）
-
-异常处理：
-  - errcode=-14（session 过期）：清除 token，停止 bridge，等待重新登录
-  - 连续 3 次失败：退避 30s 再重试
-  - 单条消息处理异常：记录日志，不影响主循环
-"""
 from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
+from collections import deque
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from urllib.parse import urlsplit
 
 import httpx
 
-from .adapter import AIAdapter
+from ._http import weixin_origin
+from .adapter import AIAdapterProtocol
 from .auth import WeixinAuth
 from .ilink_client import MEDIA_TYPE_MAP, ILinkClient, ILinkHTTPError, upload_media
-from .models import AdapterReply, MediaReplyItem, Reply, TextReplyItem, WeixinMessage
-from .storage import WEIXIN_CURSOR, WEIXIN_SESSION_PREFIX, RedisStorage, Storage
+from .inbox import Inbox
+from .models import (
+    AdapterReply,
+    MediaReplyItem,
+    Reply,
+    ReplyTarget,
+    SendReceipt,
+    TextReplyItem,
+    WeixinMessage,
+)
+from .storage import WEIXIN_SESSION_PREFIX, RedisStorage, Storage
 
 logger = logging.getLogger(__name__)
+Receiver = Callable[[WeixinMessage], Awaitable[None]]
 
 
 async def _keepalive_typing(
-    client: httpx.AsyncClient,
-    ilink: ILinkClient,
-    to_user_id: str,
-    context_token: str,
-    typing_ticket: str,
+    client: httpx.AsyncClient, ilink: ILinkClient, msg: WeixinMessage, ticket: str
 ) -> None:
-    """每 5s 发一次 typing 状态，直到被取消（AI 回复完成后取消）"""
-    try:
-        while True:
-            try:
-                await ilink.sendtyping(client, to_user_id, context_token, typing_ticket, status=1)
-            except Exception as e:
-                logger.debug("WeChat bridge: sendtyping keepalive 失败 | error=%s", e)
-            await asyncio.sleep(5)
-    except asyncio.CancelledError:
-        pass
+    while True:
+        try:
+            await ilink.sendtyping(client, msg.from_user_id, msg.context_token, ticket, status=1)
+        except (httpx.HTTPError, ILinkHTTPError, ValueError):
+            logger.debug("微信输入状态暂不可用")
+        await asyncio.sleep(5)
 
 
 def _normalize_reply(raw: AdapterReply) -> Reply:
-    """将适配器返回值统一为 Reply 对象"""
     if isinstance(raw, str):
         return Reply(items=[TextReplyItem(raw)] if raw else [])
     return raw
 
 
 class WeixinBridge:
-    """
-    微信 iLink Bot 消息桥接
+    """一个实例管理一个账号，一个存储前缀同一时刻只运行一个实例。
 
-    每条用户消息作为独立 asyncio.Task 并发处理，互不阻塞。
-
-    Usage:
-        bridge = WeixinBridge(adapter=MyAdapter(), redis_url="redis://localhost")
-        await bridge.start()
-
-    媒体支持（需安装 cryptography）：
-        bridge = WeixinBridge(
-            adapter=MyMediaAdapter(),
-            redis_url="redis://localhost",
-            auto_download_media=True,   # 自动下载入站媒体到 item.media_bytes
-        )
+    adapter 用于即时回答。receiver 用于持久接单，返回即确认，异常时保留消息供恢复。
+    receiver 必须按 delivery_id 幂等处理，默认要求有扫码人身份。
     """
 
     def __init__(
         self,
-        adapter: AIAdapter,
+        adapter: AIAdapterProtocol | None = None,
         storage: Storage | None = None,
         redis_url: str = "redis://localhost",
         session_ttl: int = 3600,
         max_concurrent_tasks: int = 10,
         auto_download_media: bool = False,
         key_prefix: str = "",
+        *,
+        receiver: Receiver | None = None,
+        require_owner: bool | None = None,
     ) -> None:
-        """
-        Args:
-            adapter:              AI 适配器实例（实现了 reply() 方法）
-            storage:              存储后端；None 时自动创建 RedisStorage(redis_url, key_prefix)
-            redis_url:            Redis 连接 URL（storage=None 时有效）
-            session_ttl:          会话空闲 TTL（秒），超时后下一条消息开新会话（默认 1 小时）
-            max_concurrent_tasks: 最大并发消息处理数（默认 10）
-            auto_download_media:  True 时在调用 adapter 前自动下载媒体到 item.media_bytes
-                                  需要安装 cryptography：pip install 'wxbridge[media]'
-            key_prefix:           Redis key 前缀，用于多账号隔离，如 "wxbridge:bot_a:"
-                                  storage=None 时生效；传入自定义 storage 时忽略此参数
-        """
+        if (adapter is None) == (receiver is None):
+            raise ValueError("请只指定 adapter 或 receiver 中的一项")
+        if max_concurrent_tasks < 1 or session_ttl < 1:
+            raise ValueError("并发数和会话有效期必须为正数")
         self._adapter = adapter
-        self._storage: Storage = storage if storage is not None else RedisStorage(redis_url, key_prefix=key_prefix)
+        self._receiver = receiver
+        self._require_owner = receiver is not None if require_owner is None else require_owner
+        self._storage = storage if storage is not None else RedisStorage(redis_url, key_prefix)
         self._session_ttl = session_ttl
-        self._auth = WeixinAuth(self._storage)
+        self._binding_lock = asyncio.Lock()
+        self._auth = WeixinAuth(self._storage, binding_lock=self._binding_lock)
         self._task: asyncio.Task[None] | None = None
         self._running = False
-        self._pending_tasks: set[asyncio.Task[None]] = set()
+        self._max_concurrent_tasks = max_concurrent_tasks
         self._semaphore = asyncio.Semaphore(max_concurrent_tasks)
         self._auto_download_media = auto_download_media
 
     @property
     def is_running(self) -> bool:
+        """轮询任务是否仍在运行。"""
         return self._running and self._task is not None and not self._task.done()
 
     @property
     def auth(self) -> WeixinAuth:
-        """暴露认证管理器，供调用方发起登录流程"""
+        """当前账号的登录接口。"""
         return self._auth
 
     async def is_healthy(self) -> bool:
-        """bridge 运行中且 token 有效时返回 True，用于 FastAPI 健康检查"""
-        if not self.is_running:
-            return False
-        return await self._auth.load_token() is not None
+        """检查本地任务和凭证是否存在，不代表微信已确认在线。"""
+        return self.is_running and await self._auth.load_token() is not None
 
     async def start(self) -> None:
-        """
-        启动消息桥接后台任务（幂等：已运行则跳过）
-
-        调用前应确保 bot_token 已写入存储（即已完成微信登录）。
-        """
-        if self.is_running:
-            logger.info("WeChat bridge 已在运行，跳过重复启动")
+        """启动轮询。使用 wait 观察终止原因。"""
+        if self._task and not self._task.done():
             return
         self._running = True
         self._task = asyncio.create_task(self._run(), name="weixin_bridge")
-        logger.info("WeChat bridge 后台任务已启动")
+        self._task.add_done_callback(self._report_failure)
+
+    @staticmethod
+    def _report_failure(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("微信收件停止，请检查绑定或存储 error=%s", type(error).__name__)
+
+    async def wait(self) -> None:
+        """等待当前轮询结束，向宿主传播收件和存储异常。"""
+        if self._task:
+            await asyncio.shield(self._task)
 
     async def stop(self) -> None:
-        """优雅停止桥接（等待进行中的消息处理完成，再取消主循环）"""
+        """停止长轮询，取消未确认的处理并等待任务收尾。"""
         self._running = False
-        # 等待所有进行中的消息处理任务完成
-        if self._pending_tasks:
-            await asyncio.gather(*self._pending_tasks, return_exceptions=True)
-        if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        logger.info("WeChat bridge 已停止")
+        task = self._task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
-    # ----------------------------------------------------------------
-    # 主循环
-    # ----------------------------------------------------------------
+    async def interrupted_ids(self) -> tuple[str, ...]:
+        """列出需要核对的适配器执行标识，最多保留最近 1024 条。"""
+        return await Inbox.interrupted_ids(self._storage)
+
+    async def send_text(
+        self,
+        target: ReplyTarget,
+        text: str,
+        *,
+        client_id: str | None = None,
+        run_id: str | None = None,
+    ) -> tuple[SendReceipt, ...]:
+        """按原始私聊地址异步回信，账号或扫码人变化后拒发。"""
+        async with self._binding_lock:
+            account = await self.auth.load_token()
+            owner = await self.auth.get_owner_id()
+        if (
+            not account
+            or not target.bot_id
+            or target.bot_id != account[1]
+            or not owner
+            or target.user_id != owner
+        ):
+            raise PermissionError("回信目标与当前绑定不一致，请核对微信账号")
+        if not target.context_token or not text.strip():
+            raise ValueError("请提供会话上下文和非空回复")
+        async with httpx.AsyncClient() as client:
+            return await ILinkClient(account[0], account[2]).send_text(
+                client,
+                target.user_id,
+                target.context_token,
+                text,
+                client_id=client_id,
+                run_id=run_id,
+            )
 
     async def _run(self) -> None:
-        """
-        长轮询主循环
-
-        每次循环：
-          1. 从存储读取 bot_token（若无则等待 10s）
-          2. 调用 getupdates（最长阻塞 35s）
-          3. 对每条用户消息派发独立 Task（复用 HTTP 连接池）
-          4. 异常时指数退避，errcode=-14 时清除 token 并停止
-        """
-        logger.info("WeChat bridge 主循环启动")
-        consecutive_errors = 0
-        current_token: str | None = None
-        ilink: ILinkClient | None = None
-
-        async with self._storage:
-            async with httpx.AsyncClient() as http_client:
+        try:
+            async with self._storage, httpx.AsyncClient() as client:
                 while self._running:
-                    # 加载 token（每轮都重新加载，支持 token 热刷新）
-                    token_info = await self._auth.load_token()
-                    if not token_info:
-                        logger.warning(
-                            "WeChat bridge: 尚未登录微信，10s 后重试（请先调用 auth.start_login()）"
-                        )
+                    async with self._binding_lock:
+                        account = await self.auth.load_token()
+                        owner = await self.auth.get_owner_id()
+                    if not account:
                         await asyncio.sleep(10)
                         continue
+                    if self._require_owner and (not owner or not account[1]):
+                        raise RuntimeError("凭证缺少扫码人身份，请重新扫码绑定")
+                    await self._run_account(client, account, owner)
+        finally:
+            self._running = False
 
-                    bot_token, _bot_id, base_url = token_info
-                    # token 未变时复用 ILinkClient，避免重复构造
-                    if bot_token != current_token:
-                        ilink = ILinkClient(bot_token=bot_token, base_url=base_url)
-                        current_token = bot_token
-                        # 官方 v2.1.10：账号上线时通知服务端（失败不影响收发）
-                        await ilink.notify(http_client, start=True)
-
-                    cursor = await self._storage.get(WEIXIN_CURSOR) or ""
-
-                    try:
-                        msgs, new_cursor, errcode = await ilink.getupdates(http_client, cursor)  # type: ignore[union-attr]
-                    except asyncio.CancelledError:
-                        raise
-                    except ILinkHTTPError as e:
-                        if e.auth_failed:
-                            logger.error("WeChat HTTP 401: token 失效，清除 token 并停止 bridge")
-                            await self._auth.clear_token()
-                            self._running = False
-                            return
-                        consecutive_errors += 1
-                        backoff = 60 if e.rate_limited else (30 if consecutive_errors >= 3 else 2)
-                        logger.warning(
-                            "WeChat HTTP %d（第 %d 次）: %s，%ds 后重试",
-                            e.status_code, consecutive_errors, e, backoff,
-                        )
-                        await asyncio.sleep(backoff)
-                        continue
-                    except Exception as e:
-                        consecutive_errors += 1
-                        backoff = 30 if consecutive_errors >= 3 else 2
-                        logger.warning(
-                            "WeChat getupdates 异常（第 %d 次）: %s，%ds 后重试",
-                            consecutive_errors, e, backoff,
-                        )
-                        await asyncio.sleep(backoff)
-                        continue
-
-                    consecutive_errors = 0
-
-                    # session 过期（errcode=-14）：token 已失效，清除并停止 bridge
-                    if errcode == -14:
-                        logger.error(
-                            "WeChat session 已过期（errcode=-14），token 已失效。"
-                            "正在清除 token，请重新调用 auth.start_login() 扫码登录"
-                        )
-                        await self._auth.clear_token()
-                        await self._adapter.on_session_expired()
-                        self._running = False
+    async def _run_account(
+        self, client: httpx.AsyncClient, account: tuple[str, str, str], owner: str | None
+    ) -> None:
+        token, bot_id, base = account
+        ilink = ILinkClient(token, base)
+        inbox = Inbox(
+            self._storage,
+            self._binding_lock,
+            token,
+            bot_id,
+            owner,
+            receiver=self._receiver is not None,
+        )
+        await inbox.restore()
+        await ilink.notify(client, start=True)
+        try:
+            if inbox.pending:
+                await self._drain(client, ilink, inbox)
+            failures = 0
+            while self._running and await self.auth.load_token() == account:
+                try:
+                    messages, cursor, error = await ilink.getupdates(client, inbox.cursor)
+                except ILinkHTTPError as exc:
+                    if exc.auth_failed:
+                        await self._expired(token)
                         return
+                    if not exc.retryable:
+                        raise
+                    failures += 1
+                    await asyncio.sleep(60 if exc.rate_limited else (30 if failures >= 3 else 2))
+                    continue
+                except httpx.TransportError as exc:
+                    failures += 1
+                    logger.warning("微信轮询网络故障 error=%s", type(exc).__name__)
+                    await asyncio.sleep(30 if failures >= 3 else 2)
+                    continue
 
-                    # 持久化游标（服务重启后从断点继续）
-                    if new_cursor and new_cursor != cursor:
-                        await self._storage.set(WEIXIN_CURSOR, new_cursor)
+                if error == -14:
+                    await self._expired(token)
+                    return
+                if error:
+                    failures += 1
+                    logger.warning("微信拒绝拉取消息 code=%d", error)
+                    await asyncio.sleep(30 if failures >= 3 else 2)
+                    continue
+                failures = 0
+                if not self._running or await self.auth.load_token() != account:
+                    return
+                await inbox.stage(messages, cursor)
+                if inbox.pending:
+                    await self._drain(client, ilink, inbox)
+        finally:
+            if await self.auth.load_token() == account:
+                await ilink.notify(client, start=False)
 
-                    # 只处理用户发来的消息（message_type=1），跳过 Bot 自己发出的（message_type=2）
-                    for msg in msgs:
-                        if msg.message_type != 1:
-                            continue
-                        task: asyncio.Task[None] = asyncio.create_task(
-                            self._handle_message(http_client, ilink, msg),  # type: ignore[union-attr]
-                            name=f"weixin_msg_{msg.message_id}",
-                        )
-                        self._pending_tasks.add(task)
-                        task.add_done_callback(self._pending_tasks.discard)
+    async def _expired(self, token: str) -> None:
+        if await self.auth.expire_token(token):
+            self._running = False
+            callback = getattr(self._adapter, "on_session_expired", None)
+            if callback:
+                await callback()
 
-                # 正常退出（self._running=False）时通知服务端账号下线
-                if ilink is not None:
-                    await ilink.notify(http_client, start=False)
+    async def _drain(self, client: httpx.AsyncClient, ilink: ILinkClient, inbox: Inbox) -> None:
+        # 同一发送者串行，跨发送者只创建有界数量的工作任务。
+        grouped: dict[str, list[WeixinMessage]] = {}
+        for msg in inbox.pending:
+            grouped.setdefault(msg.from_user_id, []).append(msg)
+        streams = deque(grouped.values())
 
-        logger.info("WeChat bridge 主循环退出")
+        async def worker() -> None:
+            while streams and self._running:
+                for original in streams.popleft():
+                    if not self._running:
+                        return
+                    account = await self.auth.load_token()
+                    if not account or account[0] != ilink.bot_token:
+                        return
+                    # 回调可修改入参，不能污染其他任务同时保存的恢复点。
+                    msg = original.model_copy(deep=True)
+                    if self._auto_download_media:
+                        await self._download_media_items(client, ilink, msg)
+                    if self._receiver is not None:
+                        # 下载期间可能已经解绑，不能把旧消息交给新绑定。
+                        if await self.auth.load_token() != account:
+                            return
+                        await self._receiver(msg)
+                        await inbox.finish(original.delivery_id)
+                    else:
+                        await inbox.begin(original.delivery_id)
+                        ok = await self._handle_message(client, ilink, msg)
+                        await inbox.finish(original.delivery_id, interrupted=not ok)
 
-    # ----------------------------------------------------------------
-    # 单条消息处理
-    # ----------------------------------------------------------------
+        tasks = [
+            asyncio.create_task(worker(), name="weixin_inbound")
+            for _ in range(min(len(streams), self._max_concurrent_tasks))
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _handle_message(
         self, http_client: httpx.AsyncClient, ilink: ILinkClient, msg: WeixinMessage
-    ) -> None:
-        """
-        处理单条用户消息：（可选）下载媒体 → 调用 adapter.reply() → 发送回复。
-
-        复用主循环的 httpx.AsyncClient 连接池，避免每条消息建立新 TCP 连接。
-        """
+    ) -> bool:
+        """兼容即时答复适配器。异常留待核对，取消继续传播。"""
+        if not msg.text and not any(item.media_bytes is not None for item in msg.items):
+            if not msg.has_media or not self._auto_download_media:
+                return True
         async with self._semaphore:
-            # 自动下载媒体
-            if self._auto_download_media and (msg.has_media or any(
-                item.type == 3 and not item.text for item in msg.items
-            )):
-                await self._download_media_items(http_client, ilink, msg)
-
-            has_text = bool(msg.text)
-            has_downloaded_media = any(
-                item.media_bytes is not None for item in msg.items
-            )
-
-            if not has_text and not has_downloaded_media:
-                if not msg.has_media:
-                    # 真正的空消息（无文字、无媒体）→ 跳过
-                    logger.debug(
-                        "WeChat bridge: 跳过空消息 | from=%s",
-                        msg.from_user_id,
-                    )
-                    return
-                if not self._auto_download_media:
-                    # 有媒体但用户未开启自动下载 → 跳过（明确配置行为）
-                    logger.debug(
-                        "WeChat bridge: 跳过媒体消息（auto_download_media=False）| from=%s",
-                        msg.from_user_id,
-                    )
-                    return
-                # auto_download_media=True 但下载失败（CDN 字段缺失或网络错误）
-                # 仍调用 adapter，由 adapter 决定如何处理（media_bytes=None）
-                logger.warning(
-                    "WeChat bridge: 媒体下载失败，仍转发至 adapter | from=%s | media_count=%d",
-                    msg.from_user_id,
-                    len(msg.media_items),
-                )
-
-            logger.info(
-                "WeChat bridge: 收到消息 | from=%s | text=%.80r | media=%d",
-                msg.from_user_id,
-                msg.text,
-                len(msg.media_items),
-            )
-
-            session_key = f"{WEIXIN_SESSION_PREFIX}{msg.from_user_id}"
+            session_key = f"{WEIXIN_SESSION_PREFIX}{msg.to_user_id}:{msg.from_user_id}"
             existing = await self._storage.get(session_key)
-            if existing is None:
-                await self._adapter.on_new_session(msg.from_user_id)
             await self._storage.set(session_key, "1", ttl=self._session_ttl)
-
-            # 获取 typing_ticket 并发送"正在输入"状态
-            typing_ticket: str | None = None
-            typing_task: asyncio.Task[None] | None = None
             try:
-                config = await ilink.getconfig(http_client, msg.from_user_id, msg.context_token)
-                typing_ticket = config.get("typing_ticket")
-            except Exception as e:
-                logger.debug("WeChat bridge: getconfig 失败（typing 不可用）| error=%s", e)
-
-            if typing_ticket:
-                typing_task = asyncio.create_task(
-                    _keepalive_typing(http_client, ilink, msg.from_user_id, msg.context_token, typing_ticket),
-                    name=f"weixin_typing_{msg.message_id}",
-                )
-
-            try:
-                raw_reply = await self._adapter.reply(msg)
-                reply = _normalize_reply(raw_reply)
-
-                if not reply.items:
-                    logger.warning(
-                        "WeChat bridge: adapter 返回空回复 | from=%s", msg.from_user_id
-                    )
-                    return
-
-                await self._send_reply(http_client, ilink, msg, reply)
-
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
+                on_new_session = getattr(self._adapter, "on_new_session", None)
+                if existing is None and on_new_session:
+                    await on_new_session(msg.from_user_id)
+                return await self._reply(http_client, ilink, msg)
+            except Exception as exc:
+                # 第三方适配器可以抛出任意异常，不能让其私密正文进入日志。
                 logger.error(
-                    "WeChat bridge: 消息处理异常 | from=%s | error=%s",
-                    msg.from_user_id,
-                    e,
-                    exc_info=True,
+                    "微信适配器处理失败 delivery_id=%s error=%s",
+                    msg.delivery_id,
+                    type(exc).__name__,
                 )
-            finally:
-                # 取消 typing keepalive，发送取消状态
-                if typing_task and not typing_task.done():
-                    typing_task.cancel()
-                    try:
-                        await typing_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                if typing_ticket:
-                    try:
-                        await ilink.sendtyping(
-                            http_client, msg.from_user_id, msg.context_token,
-                            typing_ticket, status=2,
-                        )
-                    except Exception as e:
-                        logger.debug("WeChat bridge: sendtyping cancel 失败 | error=%s", e)
+                return False
+
+    async def _reply(
+        self, client: httpx.AsyncClient, ilink: ILinkClient, msg: WeixinMessage
+    ) -> bool:
+        if self._adapter is None:
+            raise RuntimeError("未配置微信回复适配器")
+        try:
+            config = await ilink.getconfig(client, msg.from_user_id, msg.context_token)
+        except (httpx.HTTPError, ILinkHTTPError, ValueError):
+            config = {}
+        ticket = config.get("typing_ticket") if isinstance(config, dict) else None
+        typing = (
+            asyncio.create_task(_keepalive_typing(client, ilink, msg, ticket)) if ticket else None
+        )
+        try:
+            reply = _normalize_reply(await self._adapter.reply(msg))
+            if msg.delivery_id:
+                account = await self.auth.load_token()
+                if not account or account[0] != ilink.bot_token:
+                    return False
+            return await self._send_reply(client, ilink, msg, reply)
+        finally:
+            if typing and ticket:
+                typing.cancel()
+                with suppress(asyncio.CancelledError):
+                    await typing
+                try:
+                    await ilink.sendtyping(
+                        client, msg.from_user_id, msg.context_token, ticket, status=2
+                    )
+                except (httpx.HTTPError, ILinkHTTPError, ValueError):
+                    logger.debug("微信输入状态结束通知失败")
 
     async def _download_media_items(
-        self,
-        http_client: httpx.AsyncClient,
-        ilink: ILinkClient,
-        msg: WeixinMessage,
+        self, client: httpx.AsyncClient, ilink: ILinkClient, msg: WeixinMessage
     ) -> None:
-        """为消息中所有带 CDN 字段的媒体 item 下载内容到 item.media_bytes"""
         for item in msg.items:
-            # type=2/4/5：图片/文件/视频，总是下载
-            # type=3：语音，仅在 STT 转写失败（text 为空）时才下载 SILK 音频
-            if item.type in (2, 4, 5):
-                pass
-            elif item.type == 3 and not item.text:
-                pass  # 语音且无 STT 文字：需下载 SILK
-            else:
+            if item.type not in (2, 4, 5) and not (item.type == 3 and not item.text):
                 continue
-            # 官方 v2.3.x+：encrypt_query_param 与 full_url 有其一即可下载
             if not (item.encrypt_query_param or item.full_url) or not item.aes_key:
                 continue
             try:
+                # 自动下载只允许微信的 HTTPS 源站，不跟随附件中的任意外站地址。
+                if item.full_url:
+                    parts = urlsplit(item.full_url)
+                    weixin_origin(f"{parts.scheme}://{parts.netloc}")
                 item.media_bytes = await ilink.download_media(
-                    http_client,
+                    client,
                     item.encrypt_query_param or "",
                     item.aes_key,
                     full_url=item.full_url or "",
                 )
-                logger.debug(
-                    "WeChat bridge: 媒体下载完成 | type=%d | size=%d | from=%s",
-                    item.type, len(item.media_bytes), msg.from_user_id,
-                )
-            except Exception as e:
-                logger.warning(
-                    "WeChat bridge: 媒体下载失败 | type=%d | from=%s | error=%s",
-                    item.type, msg.from_user_id, e,
-                )
+            except (httpx.HTTPError, ILinkHTTPError, ValueError) as exc:
+                logger.warning("微信媒体下载失败 type=%d error=%s", item.type, type(exc).__name__)
 
     async def _send_reply(
-        self,
-        http_client: httpx.AsyncClient,
-        ilink: ILinkClient,
-        msg: WeixinMessage,
-        reply: Reply,
-    ) -> None:
-        """按序发送 Reply 中的每个 ReplyItem"""
-        import uuid
-        run_id = str(uuid.uuid4())  # 一次回复的标识，跨多条消息保持一致（官方 v2.4.4）
+        self, client: httpx.AsyncClient, ilink: ILinkClient, msg: WeixinMessage, reply: Reply
+    ) -> bool:
+        run_id = str(uuid.uuid4())
         for item in reply.items:
             if isinstance(item, TextReplyItem):
-                text = item.text
-                if not text or not text.strip():
+                if not item.text.strip():
                     continue
-                ok = await ilink.sendmessage(
-                    client=http_client,
-                    to_user_id=msg.from_user_id,
-                    context_token=msg.context_token,
-                    text=text,
-                    run_id=run_id,
-                )
-                if ok:
-                    logger.info(
-                        "WeChat bridge: 文本回复已发送 | to=%s | len=%d",
-                        msg.from_user_id, len(text),
-                    )
-                else:
-                    logger.warning(
-                        "WeChat bridge: sendmessage ret 非预期值 | to=%s（消息可能已投递）",
-                        msg.from_user_id,
-                    )
-
+                if not await ilink.sendmessage(
+                    client, msg.from_user_id, msg.context_token, item.text, run_id=run_id
+                ):
+                    return False
             elif isinstance(item, MediaReplyItem):
-                media_type_int = MEDIA_TYPE_MAP.get(item.media_type, 4)
-                try:
-                    item_dict = await upload_media(
-                        ilink, http_client, item.data, media_type_int,
-                        filename=item.filename, to_user_id=msg.from_user_id,
-                    )
-                    ok = await ilink.sendmessage_items(
-                        client=http_client,
-                        to_user_id=msg.from_user_id,
-                        context_token=msg.context_token,
-                        item_list=[item_dict],
-                        run_id=run_id,
-                    )
-                    if ok:
-                        logger.info(
-                            "WeChat bridge: 媒体回复已发送 | to=%s | type=%s | size=%d",
-                            msg.from_user_id, item.media_type, len(item.data),
-                        )
-                    else:
-                        logger.warning(
-                            "WeChat bridge: 媒体 sendmessage ret 非预期值 | to=%s",
-                            msg.from_user_id,
-                        )
-                except Exception as e:
-                    logger.error(
-                        "WeChat bridge: 媒体回复发送失败 | to=%s | type=%s | error=%s",
-                        msg.from_user_id, item.media_type, e,
-                        exc_info=True,
-                    )
+                payload = await upload_media(
+                    ilink,
+                    client,
+                    item.data,
+                    MEDIA_TYPE_MAP.get(item.media_type, 4),
+                    filename=item.filename,
+                    to_user_id=msg.from_user_id,
+                )
+                if not await ilink.sendmessage_items(
+                    client, msg.from_user_id, msg.context_token, [payload], run_id=run_id
+                ):
+                    return False
+        return True

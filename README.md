@@ -1,470 +1,169 @@
 # WXBridge
 
-让**任何 AI 产品**都可以通过腾讯 iLink Bot API 接入微信个人号——而不仅仅是特定平台。
+通过腾讯 iLink Bot 给 Python 应用接入微信 ClawBot 私聊。库负责扫码绑定、长轮询、收件恢复、消息解析、定向回信和媒体传输。无需启动 OpenClaw。
 
-WXBridge 负责全部微信协议细节（认证、长轮询、游标持久化、消息解析、媒体加密传输、发送），你只需实现一个方法：
-
-```
-微信用户
-    ↓ 发送消息（文本 / 图片 / 文件 / 视频）
-腾讯 iLink Bot API  (长轮询，服务端 35s 超时)
-    ↓
-WeixinBridge  (核心循环 + 媒体下载/上传)
-    ↓ 调用
-AIAdapter  ←──── 你只需实现此接口
-    ↓ 返回 str 或 Reply（文本 + 媒体任意组合）
-sendmessage → 微信用户
-```
-
----
+| 应用场景 | 接入方式 | 何时确认收件 |
+| --- | --- | --- |
+| 聊天、回显 | 实现 `AIAdapter.reply(message)` | 适配器完成处理并尝试回信后 |
+| 持久任务、排队对话 | 注入 `receiver(message)` | 宿主完成持久接单并正常返回后 |
 
 ## 安装
 
+需要 Python 3.10 及以上。使用 Redis 和媒体收发时，从 PyPI 安装完整依赖。
+
 ```bash
-# 核心库（仅文本收发）
-pip install wxbridge
-
-# 含 Redis 支持（生产推荐）
-pip install "wxbridge[redis]"
-
-# 含媒体传输支持（图片/文件/视频，需要 cryptography）
-pip install "wxbridge[media]"
-
-# 全部功能（Redis + 媒体）
-pip install "wxbridge[full]"
+python -m pip install -U "wxbridge[full]"
 ```
 
-> 需要 Python 3.10+
+基础安装 `python -m pip install -U wxbridge` 提供 HTTP 客户端和内存存储。可选依赖 `redis` 提供持久存储，`media` 提供媒体加解密，`full` 包含两者。调试面板另用 `server`，开发用 `dev`。
 
----
+从源码安装时，在仓库根目录运行 `python -m pip install -e ".[full]"`。
 
 ## 快速开始
 
-### 文本适配器（最简）
-
-```python
-from wxbridge import AIAdapter, WeixinMessage
-
-class MyAdapter(AIAdapter):
-    async def reply(self, message: WeixinMessage) -> str:
-        # message.text          — 用户文本（或语音转写结果）
-        # message.from_user_id  — 稳定的 iLink UID（用作用户唯一标识）
-        return await my_ai.chat(message.from_user_id, message.text)
-```
-
-### 启动桥接
+下面的例子用内存存储，退出进程后需要重新扫码。将微信返回的链接或图片内容显示在自己的设备上，避免输出到服务日志。
 
 ```python
 import asyncio
-from wxbridge import WeixinBridge
+from getpass import getpass
 
-async def main():
-    bridge = WeixinBridge(adapter=MyAdapter(), redis_url="redis://localhost")
+from wxbridge import AIAdapter, DictStorage, WeixinBridge, WeixinMessage
 
-    # 首次使用需要扫码登录
-    if not await bridge.auth.load_token():
-        qrcode_token, qrcode_img = await bridge.auth.start_login()
-        print("请扫描二维码")
-        await bridge.auth.poll_login()  # 等待用户扫码确认
 
+class Echo(AIAdapter):
+    async def reply(self, message: WeixinMessage) -> str:
+        return message.text or ""
+
+
+async def main() -> None:
+    bridge = WeixinBridge(adapter=Echo(), storage=DictStorage(), require_owner=True)
+    _, image = await bridge.auth.start_login()
+    print(image)
+    status = await bridge.auth.poll_login()
+    while status == "need_verifycode":
+        pin = await asyncio.to_thread(getpass, "请输入手机微信显示的 PIN ")
+        status = await bridge.auth.poll_login(verify_code=pin)
+    if status != "confirmed":
+        raise RuntimeError("未完成绑定，请重新扫码")
     await bridge.start()
-    await asyncio.Event().wait()  # 保持运行
+    try:
+        await bridge.wait()
+    finally:
+        await bridge.stop()
+
 
 asyncio.run(main())
 ```
 
----
+### 本人扫码和账号隔离
 
-## 媒体收发
+- `start_login(verify_pin=True)` 可主动请求 PIN。微信也可能自行要求验证。两种验证码提示都返回 `need_verifycode`。PIN 用字符串传入，保留前导零，只随下一次轮询提交，不落库。过期或锁定后自动换码，单次轮询流程最多尝试三张码。界面可用 `get_pending_qrcode_img()` 更新二维码。
+- `load_token()` 保留原三元组 `(bot_token, bot_id, base_url)`。另用 `get_owner_id()` 取得扫码人 ID。它是微信侧身份，宿主需要将已登录的产品用户与此次绑定关联。
+- 已知扫码人时只处理该人的私聊。带群标识、Bot 自发、收件 Bot 不匹配的消息都会在下载附件前过滤。旧凭证可能缺少扫码人。此时 `receiver` 默认停止接单并要求重新绑定，`adapter` 为兼容旧版仍接受用户消息。涉及私密数据时应显式设 `require_owner=True`。
+- 收件接口返回 HTTP 401 或业务码 `-14` 会使当前凭证失效并停止轮询。重新绑定同一 Bot 和扫码人后保留收件进度。主动退出请先 `await bridge.stop()`，再 `await bridge.auth.clear_token()`，会删除凭证和本地收件记录。
+- 每个产品账号使用独立的存储前缀，每个前缀只启动一个轮询实例。切换账号前先停止旧实例。不要在多个进程中同时轮询同一绑定。
 
-> 需要 `pip install "wxbridge[media]"`（依赖 `cryptography`）。
+## 异步接单和回信
 
-媒体文件经 **AES-128-ECB 加密**后通过腾讯 CDN 传输。WXBridge 封装了全部加密/解密细节。
-
-### 接收媒体（入站）
-
-开启 `auto_download_media=True` 后，bridge 在调用 `adapter.reply()` 前自动下载并解密媒体内容，填充到 `item.media_bytes`：
-
-```python
-from wxbridge import AIAdapter, WeixinMessage, Reply
-from wxbridge.models import AdapterReply
-
-class MediaAdapter(AIAdapter):
-    async def reply(self, message: WeixinMessage) -> AdapterReply:
-        for item in message.media_items:   # 图片/文件/视频条目
-            if item.media_bytes is None:
-                return Reply.text("媒体下载失败")
-
-            if item.type == 2:   # 图片
-                # item.media_bytes 是解密后的原始图片字节
-                return Reply.image(item.media_bytes)   # 直接回传
-
-            elif item.type == 4:  # 文件
-                return Reply.file(item.media_bytes, filename=item.filename or "file")
-
-        return Reply.text(f"你说：{message.text}")
-
-bridge = WeixinBridge(
-    adapter=MediaAdapter(),
-    redis_url="redis://localhost",
-    auto_download_media=True,    # 开启自动下载
-)
-```
-
-`message.media_items` 只返回图片（type=2）、文件（type=4）、视频（type=5）条目；
-语音（type=3）已在服务端完成 STT 转写，直接通过 `message.text` 读取。
-
-### 发送媒体（出站）
-
-返回 `Reply` 对象即可，WXBridge 自动处理加密上传：
+下面的 `jobs` 由宿主实现。将接单 ID、任务和回信地址放进同一笔事务，用唯一约束对接单 ID 去重。回调只等待这笔事务完成。后台工作结束后取出原回信地址即可发送。WXBridge 不依赖宿主的任务队列或模型。
 
 ```python
-from wxbridge.models import Reply
+from wxbridge import RedisStorage, ReplyTarget, WeixinBridge, WeixinMessage
 
-# 纯图片
-return Reply.image(png_bytes)
 
-# 纯文件
-return Reply.file(pdf_bytes, filename="report.pdf")
+def make_bridge(redis_url, binding_id, jobs):
+    async def receive(message: WeixinMessage) -> None:
+        await jobs.accept_once(
+            binding_id=binding_id,
+            request_id=message.delivery_id,
+            text=message.text,
+            reply_target=message.reply_target,
+        )
 
-# 视频
-return Reply.video(mp4_bytes, filename="clip.mp4")
+    return WeixinBridge(
+        receiver=receive,
+        storage=RedisStorage(redis_url, key_prefix=f"wx:{binding_id}:"),
+    )
 
-# 文本 + 图片（顺序发送两条消息）
-return Reply(items=[
-    TextReplyItem("这是结果图："),
-    MediaReplyItem(data=chart_bytes, media_type="image"),
-])
 
-# 仍然可以直接返回 str（向后兼容）
-return "你好！"
+async def reply(bridge: WeixinBridge, target: ReplyTarget, text: str, job_id: str):
+    return await bridge.send_text(target, text, client_id=job_id, run_id=job_id)
 ```
 
-### `Reply` 类型参考
+沿用快速开始的绑定和启动步骤。已有凭证可通过 `await bridge.auth.load_token()` 判断。若回调抛出异常，`wait()` 会向宿主传播该异常并停止本次轮询。修复原因后再次启动，未确认的消息会先于新消息交给回调。
 
-| 类型 | 说明 |
-|---|---|
-| `str` | 纯文本回复（向后兼容，等同于 `Reply.text(...)` ） |
-| `Reply.text(content)` | 纯文本 |
-| `Reply.image(data)` | 图片（bytes） |
-| `Reply.file(data, filename)` | 文件（bytes + 文件名） |
-| `Reply.video(data, filename?)` | 视频（bytes） |
-| `Reply(items=[...])` | 任意组合，按顺序逐条发送 |
+`ReplyTarget` 只包含 Bot、对端、原会话的 `context_token` 和结构版本。宿主应加密保存，回信时再核对任务与产品用户的归属。桥接层会复核当前 Bot 和扫码人。微信可能拒收延迟回复，请为重要任务保留站内结果。
 
-`AdapterReply = str | Reply`，二者均可作为 `reply()` 的返回值。
+### 发送结果
 
----
+新接口 `bridge.send_text` 和底层 `ILinkClient.send_text` 返回各段的 `SendReceipt`。文本按 4000 个 UTF-16 代码单元分段，每段使用独立的 `client_id`。可传同一个 `run_id` 关联多段。
 
-## AIAdapter 接口
+| 状态 | 含义 | 建议处理 |
+| --- | --- | --- |
+| `accepted` | 微信返回成功码和消息 ID | 记录回执，用户是否已读仍未知 |
+| `rejected` | 微信明确返回业务错误 | 停止后续分段，检查错误码 |
+| `unknown` | 响应缺少确认信息，例如只有成功码 | 留待核对，避免自动重发 |
+
+HTTP 失败、超时或无效响应会抛出异常。前面已有分段返回时，`PartialSendError.receipts` 保留先前回执，`client_id` 指向出错的分段。服务端是否按客户端 ID 去重没有保证。兼容接口 `sendmessage` 和 `sendmessage_items` 仍返回布尔值，只在收到明确拒绝的业务响应时返回 `False`。
+
+## 可靠收件
+
+1. 按绑定身份过滤消息。将本批待处理内容和下一游标一起写入 `weixin:inbox`，写入成功后才分发。只有旧游标的安装会从原位置继续。
+2. 同一发送者按顺序处理。跨发送者并发上限由 `max_concurrent_tasks` 控制，默认 10。整批确认后刷新旧版 `weixin:cursor`。
+3. `receiver` 在确认前中断会重放。重复回调使用相同 `delivery_id`。优先按上游消息 ID、其次按客户端 ID 去重。两者都缺失时，仅保证本地恢复用同一 ID。
+4. 即时答复模式的适配器可能有外部副作用。已进入执行时中断的消息不会自动重跑，重启后可用 `await bridge.interrupted_ids()` 查看待核对的 ID。已完成和中断各保留最近 1024 个 ID，清除相应消息原文。
+
+`DictStorage` 仅适合单进程调试。Redis 的实际恢复能力取决于实例的持久化、备份和淘汰策略。自定义存储需满足 [Storage 协议](wxbridge/storage.py)，对单个键的写入必须原子完成。收件记录在处理期间包含正文和媒体凭据。请限制访问，保护存储和备份。
+
+## 即时回复和媒体
+
+`AIAdapter.reply` 可返回纯文本或 `Reply`。空字符串表示无需回信。会话空闲超过 `session_ttl`（默认 3600 秒）后，再次接收时触发可选的 `on_new_session`。宿主自行管理对话历史。
 
 ```python
-from wxbridge import AIAdapter, WeixinMessage
-from wxbridge.models import AdapterReply
+from wxbridge import MediaReplyItem, Reply, TextReplyItem
 
-class AIAdapter(ABC):
-    @abstractmethod
-    async def reply(self, message: WeixinMessage) -> AdapterReply:
-        """
-        处理一条微信消息并返回回复。
-
-        message 字段：
-          message.text           str | None  — 用户文本或语音 STT 转写
-          message.from_user_id   str         — 稳定的 iLink UID（用作用户唯一标识）
-          message.session_id     str         — iLink 会话 ID
-          message.context_token  str         — 由桥接层回传，适配器无需关心
-          message.media_items    list        — 媒体条目（auto_download_media=True 时含 media_bytes）
-          message.message_id     str         — 消息唯一 ID
-          message.create_time_ms int         — 消息时间戳（毫秒）
-        """
-        ...
-
-    async def on_new_session(self, from_user_id: str) -> None:
-        """会话超时后首条消息触发（默认 no-op，可覆写以重置对话历史）"""
+def report(pdf: bytes) -> Reply:
+    return Reply(items=[
+        TextReplyItem("报告已生成"),
+        MediaReplyItem(pdf, media_type="file", filename="report.pdf"),
+    ])
 ```
 
-**支持的入站消息类型：**
+| 消息 | 接收 | 即时发送 |
+| --- | --- | --- |
+| 文本 | `message.text` | `str` 或 `Reply.text(...)` |
+| 图片 | `item.type == 2` | `Reply.image(data)` |
+| 语音 | `item.type == 3`，优先读转写，否则可取原始音频和 `encode_type` | 无语音转码器 |
+| 文件 | `item.type == 4`，含文件名和大小 | `Reply.file(data, filename)` |
+| 视频 | `item.type == 5` | `Reply.video(data, filename)` |
 
-| `item.type` | 含义 | 获取内容 |
-|---|---|---|
-| 1 | 文字消息 | `message.text` |
-| 3 | 语音消息 | `message.text`（服务端 STT 转写） |
-| 2 | 图片 | `item.media_bytes`（需 `auto_download_media=True`） |
-| 4 | 文件 | `item.media_bytes` + `item.filename` + `item.filesize` |
-| 5 | 视频 | `item.media_bytes` |
+设 `auto_download_media=True` 可在回调前下载解密，结果位于 `item.media_bytes`。下载失败或未开启下载时该字段为空。引用数据位于 `item.ref_msg`，包含上游给出的 `svr_id`、标题、文本和局部引用位置。只有 ID 时由宿主在当前用户的会话内查找原文。
 
----
-
-## WeixinBridge 参数
-
-```python
-WeixinBridge(
-    adapter,                      # AI 适配器实例
-    storage=None,                 # 存储后端，None 时自动使用 RedisStorage
-    redis_url="redis://localhost", # Redis URL（storage=None 时有效）
-    session_ttl=3600,             # 会话空闲 TTL（秒），超时后触发 on_new_session
-    max_concurrent_tasks=10,      # 最大并发消息处理数
-    auto_download_media=False,    # True=自动下载入站媒体到 item.media_bytes（需 cryptography）
-)
-```
-
----
-
-## 工作原理
-
-### 长轮询消息接收
-
-WXBridge 通过 `/ilink/bot/getupdates` 长轮询（服务端最长 35 秒返回）。每次收到消息后：
-
-1. 持久化新游标到 Redis（服务重启后从断点继续，不丢消息）
-2. 过滤掉 Bot 自身发出的消息（`message_type=2`）
-3. 对每条用户消息创建独立的 `asyncio.Task`，并发调用 `adapter.reply()`
-
-### 媒体传输流程
-
-**下载（入站）**：
-
-```
-消息 JSON image_item.media.encrypt_query_param + aes_key
-    ↓
-GET https://novac2c.cdn.weixin.qq.com/c2c/download
-        ?encrypted_query_param={url_encoded_param}
-    ↓ 响应为 AES-128-ECB 加密字节
-AES-128-ECB 解密（需先将 aes_key 从 base64/hex 双重编码还原为 16 字节真实密钥）
-    ↓
-item.media_bytes（原始文件字节）
-```
-
-**上传（出站）**：`MediaReplyItem.data` → 生成随机 AES 密钥 → 加密 → `getuploadurl` 申请 URL → PUT CDN → `sendmessage` 携带 CDN 引用
-
-> **注意**：入站消息中 `encrypt_query_param` 和 `aes_key` 嵌套在 `image_item.media` 子对象内，而非 `image_item` 顶层。AES key 有两种编码：直接 base64 编码的 16 字节，或 base64 编码的 32 字符 hex 字符串（需再次 hex 解码）。
-
-### errcode=-14 处理
-
-iLink 返回 `errcode=-14` 表示 token 已过期。WXBridge 会：
-- 自动清除存储中的 token
-- 停止桥接循环
-- 需调用 `bridge.auth.start_login()` 重新扫码登录
-
----
-
-## 登录流程
-
-微信登录通过扫描二维码完成，token 持久化到 Redis（重启后自动恢复，无需重新扫码）。
-
-```python
-# 检查是否已登录
-if await bridge.auth.load_token():
-    print("已登录，直接启动")
-else:
-    # 申请二维码
-    qrcode_token, qrcode_img = await bridge.auth.start_login()
-    # qrcode_img 是二维码图片数据，展示给用户扫描
-
-    # 等待扫码确认（阻塞，自动处理过期重试）
-    status = await bridge.auth.poll_login()
-    # status: "confirmed" | "expired" | "error"
-
-# 查询当前登录状态
-status = await bridge.auth.get_login_status()
-# "pending" | "confirmed" | "failed" | "none"
-
-# 退出登录
-await bridge.auth.clear_token()
-```
-
----
-
-## 存储后端
-
-### RedisStorage（生产默认）
-
-```python
-bridge = WeixinBridge(adapter=MyAdapter(), redis_url="redis://localhost:6379")
-```
-
-### DictStorage（测试/开发）
-
-```python
-from wxbridge import DictStorage
-bridge = WeixinBridge(adapter=MyAdapter(), storage=DictStorage())
-```
-
-### 自定义存储后端
-
-实现 `Storage` Protocol：
-
-```python
-class MyStorage:
-    async def get(self, key: str) -> str | None: ...
-    async def set(self, key: str, value: str, ttl: int | None = None) -> None: ...
-    async def delete(self, *keys: str) -> None: ...
-    async def expire(self, key: str, ttl: int) -> None: ...
-```
-
-### Redis Key 规范
-
-| Key | 内容 | TTL |
-|---|---|---|
-| `weixin:bot_token` | iLink bot token | 永久 |
-| `weixin:bot_id` | iLink bot ID | 永久 |
-| `weixin:base_url` | 账号专属 API base URL | 永久 |
-| `weixin:cursor` | getupdates 游标 | 永久 |
-| `weixin:login:qrcode_token` | 当前二维码 token | 5 分钟 |
-| `weixin:login:qrcode_img` | 当前二维码图片 | 5 分钟 |
-| `weixin:login:status` | 登录状态 | 15 分钟 |
-
----
-
-## 嵌入 Web 框架
-
-### FastAPI
-
-```python
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from wxbridge import WeixinBridge
-
-bridge = WeixinBridge(adapter=MyAdapter(), auto_download_media=True)
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    await bridge.start()
-    yield
-    await bridge.stop()
-
-app = FastAPI(lifespan=lifespan)
-
-@app.post("/weixin/login/start")
-async def login_start():
-    token, img = await bridge.auth.start_login()
-    return {"qrcode_token": token, "qrcode_img": img}
-
-@app.get("/weixin/login/status")
-async def login_status():
-    return {"status": await bridge.auth.get_login_status()}
-
-@app.get("/weixin/health")
-async def health():
-    return {"healthy": await bridge.is_healthy()}
-```
-
----
-
-## 示例
-
-| 文件 | 说明 |
-|---|---|
-| [`examples/echo_adapter.py`](examples/echo_adapter.py) | 最简 echo 适配器，用于调试和验证接入 |
-| [`examples/openai_adapter.py`](examples/openai_adapter.py) | OpenAI ChatCompletion 适配器，支持多轮对话历史 |
-| [`examples/claude_adapter.py`](examples/claude_adapter.py) | Claude API 适配器，支持多轮对话历史 |
-| [`examples/media_adapter.py`](examples/media_adapter.py) | 媒体 echo 适配器，演示图片/文件接收与回传 |
-| [`examples/web_server.py`](examples/web_server.py) | 可视化调试面板（FastAPI），含扫码登录、消息实时查看、主动发送文本/图片/文件/视频 |
-
----
-
-## 调试 Web 面板
-
-`examples/web_server.py` 是一个开箱即用的可视化调试工具，适合在接入初期快速验证整条链路——无需编写任何业务代码。
-
-### 功能
-
-- **扫码登录**：页面内直接扫码，token 自动持久化
-- **实时消息流**：SSE 推送，收发消息即时显示（含图片缩略图、文件信息）
-- **主动发送**：向任意已联系用户发送文本、图片、文件、视频
-- **Echo 模式**（可切换）：自动将用户消息原样回显，方便测试媒体传输
-- **Bridge 控制**：启动 / 停止 / 查看运行状态
-
-### 快速启动
+## 本地调试
 
 ```bash
-# 安装依赖
-pip install 'wxbridge[media]' fastapi uvicorn
-
-# 启动（默认使用内存存储，重启后需重新扫码）
+python -m pip install -e ".[server,redis]"
 python examples/web_server.py
-
-# 使用 Redis 持久化 token（推荐，重启后无需重新扫码）
-REDIS_URL=redis://localhost python examples/web_server.py
-
-# 自定义端口
-PORT=8080 python examples/web_server.py
 ```
 
-启动后访问 `http://localhost:8000`，点击「获取登录二维码」完成扫码，即可开始收发消息。
+打开 `http://127.0.0.1:8000`。默认使用内存存储，设置 `REDIS_URL` 可复用绑定。此面板没有产品鉴权，含私聊正文和绑定入口，只供本机使用。
 
-### API 端点
+- 登录调用 `POST /api/login/start`，通过 `GET /api/login/status` 查看状态和换码结果。需要验证时向 `POST /api/login/pin` 提交表单字段 `pin`。退出调用 `POST /api/logout`。
+- `GET /api/bridge/status` 查看状态。`POST /api/bridge/start`、`/api/bridge/stop`、`/api/bridge/echo` 控制运行和回显。
+- `GET /api/messages`、`/api/messages/stream`、`/api/users` 查看消息、事件流和联系人。发送使用 `POST /api/send/text` 和 `POST /api/send/media`。
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| `POST` | `/api/login/start` | 发起扫码登录，返回二维码图片（base64）|
-| `GET` | `/api/login/status` | 查询登录状态（`pending/confirmed/failed/none`） |
-| `GET` | `/api/login/qrcode` | 以 `image/png` 返回当前二维码 |
-| `POST` | `/api/logout` | 退出登录并停止 bridge |
-| `GET` | `/api/bridge/status` | 查看 bridge 运行状态、echo 模式、存储类型 |
-| `POST` | `/api/bridge/start` | 启动 bridge |
-| `POST` | `/api/bridge/stop` | 停止 bridge |
-| `POST` | `/api/bridge/echo` | 切换 echo 模式（`enabled=true/false`） |
-| `GET` | `/api/messages` | 返回内存中全部消息记录（JSON） |
-| `GET` | `/api/messages/stream` | SSE 实时消息流 |
-| `GET` | `/api/users` | 返回曾联系过的用户 ID 列表 |
-| `POST` | `/api/send/text` | 向用户发送文本（`to_user_id`, `text`） |
-| `POST` | `/api/send/media` | 向用户发送文件（`to_user_id`, `media_type`, `file`）|
+还可参考[回显示例](examples/echo_adapter.py)、[媒体示例](examples/media_adapter.py)、[OpenAI 适配器](examples/openai_adapter.py)和 [Claude 适配器](examples/claude_adapter.py)。
 
-`/api/send/media` 的 `media_type` 可选值：`image`、`file`、`video`。
-
-> **注意**：主动发送需要目标用户先发过一条消息（用于获取 `context_token`）。
-
----
-
-## 官方 SDK 参考
-
-WXBridge 基于腾讯 iLink Bot 协议实现，协议细节参考官方 TypeScript SDK：
+## 开发与协议
 
 ```bash
-npx -y @tencent-weixin/openclaw-weixin-cli@latest install
+python -m pip install -e ".[dev]"
+python -m pytest -q
+ruff check wxbridge
+mypy wxbridge
 ```
 
-### 官方 SDK 核心文件
-
-| 文件 | 说明 |
-|---|---|
-| `src/auth/accounts.ts` | 定义 `CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"` 和 `DEFAULT_BASE_URL` |
-| `src/cdn/cdn-url.ts` | CDN URL 构造：`/download?encrypted_query_param=...` 和 `/upload?...` |
-| `src/cdn/pic-decrypt.ts` | 下载+解密，含 `parseAesKey()`（处理两种 key 编码格式） |
-| `src/cdn/cdn-upload.ts` | 上传，download param 来自响应头 `x-encrypted-param` |
-| `src/media/media-download.ts` | 按消息 item 类型分发下载逻辑，图片优先用 `image_item.aeskey`（hex）|
-| `src/monitor/monitor.ts` | 长轮询主循环 |
-| `src/messaging/process-message.ts` | 单条消息处理主流程 |
-
-### 已知协议坑点（调试记录）
-
-1. **`encrypt_query_param` 在 `media` 子对象内**：入站消息中该字段嵌套于 `image_item.media.encrypt_query_param`，不在 `image_item` 顶层。
-2. **CDN 下载路径是 `/c2c/download`**：完整 URL = `https://novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param={url_encoded}`，`encrypt_query_param` 直接 URL 编码使用，不需要 base64 解码。
-3. **AES key 双重编码**：`media.aes_key` 是 `base64(hex_string)` 格式（不是 `base64(raw_bytes)`），解密前需先 base64 decode 得到 hex 字符串，再 hex decode 得到真正的 16 字节密钥。
-
----
-
-## 开发
-
-```bash
-# 安装（含全部可选依赖）
-pip install -e ".[dev]"
-
-# 运行全部测试
-pytest
-
-# 运行单个测试
-pytest tests/test_bridge.py::test_message_dispatch
-
-# 代码检查
-ruff check .
-ruff format .
-
-# 类型检查
-mypy wxbridge/
-```
-
----
+参考[腾讯公布的 HTTP 协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol_zh_CN.md)、[腾讯插件变更记录](https://github.com/Tencent/openclaw-weixin/blob/main/CHANGELOG.zh_CN.md)和[本库的对照说明](docs/official-sdk-reference.md)。基础请求按插件 2.4.10 对齐，并适配 3.0 预发布版的本人扫码 PIN 流程。当前版本不包含他人代绑实名流程。
 
 ## 许可证
 

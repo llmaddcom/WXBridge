@@ -1,13 +1,5 @@
-"""
-微信 iLink Bot 鉴权管理
+"""微信本人扫码绑定。一个存储命名空间对应一个 Bot 和一条登录流程。"""
 
-职责：持久化 bot_token / bot_id / base_url 到存储后端，管理扫码登录流程。
-
-设计说明：
-  - token 存储在后端（默认 Redis），服务重启后自动恢复，无需重新扫码
-  - 登录流程是阻塞式的（poll_login 会等待用户扫码确认）
-  - 二维码有效期约 5 分钟，过期后最多自动重试 3 次
-"""
 from __future__ import annotations
 
 import asyncio
@@ -15,41 +7,39 @@ import logging
 
 import httpx
 
+from ._http import ILinkHTTPError, weixin_origin
 from .ilink_client import ILINK_BASE_URL, ILINK_LOGIN_BASE_URL, ILinkClient
 from .storage import (
     WEIXIN_BASE_URL,
     WEIXIN_BOT_ID,
     WEIXIN_BOT_TOKEN,
+    WEIXIN_CURSOR,
+    WEIXIN_INBOX,
+    WEIXIN_LOGIN_ORIGIN,
+    WEIXIN_LOGIN_PIN,
     WEIXIN_LOGIN_QR_IMG,
     WEIXIN_LOGIN_QR_TOKEN,
     WEIXIN_LOGIN_STATUS,
+    WEIXIN_OWNER_ID,
     Storage,
 )
 
 logger = logging.getLogger(__name__)
-
-_QR_TTL = 300       # 二维码在存储中缓存 5 分钟
-_QR_MAX_RETRY = 3   # 二维码过期后最多重新申请次数
+_QR_TTL = 300
+_QR_MAX_RETRY = 3
+_QR_KEYS = (WEIXIN_LOGIN_QR_TOKEN, WEIXIN_LOGIN_QR_IMG, WEIXIN_LOGIN_ORIGIN, WEIXIN_LOGIN_PIN)
 
 
 class WeixinAuth:
-    """
-    iLink Bot 鉴权管理
+    """扫码登录和凭证管理。旧版 load_token 的返回值仍为三元组。"""
 
-    token 存储在可插拔后端，重启后自动恢复。
-    登录流程（poll_login）会阻塞直到扫码完成或超时。
-    """
-
-    def __init__(self, storage: Storage) -> None:
+    def __init__(self, storage: Storage, *, binding_lock: asyncio.Lock | None = None) -> None:
         self._storage = storage
+        self._lock = binding_lock or asyncio.Lock()
+        self._polling = asyncio.Lock()
 
     async def load_token(self) -> tuple[str, str, str] | None:
-        """
-        从存储加载已持久化的 token
-
-        Returns:
-            (bot_token, bot_id, base_url)，未登录返回 None
-        """
+        """读取 token、Bot ID 及业务 API 源站。"""
         token = await self._storage.get(WEIXIN_BOT_TOKEN)
         if not token:
             return None
@@ -57,167 +47,197 @@ class WeixinAuth:
         base_url = await self._storage.get(WEIXIN_BASE_URL) or ILINK_BASE_URL
         return token, bot_id, base_url
 
-    async def save_token(self, bot_token: str, bot_id: str, base_url: str) -> None:
-        """将登录成功的 token 持久化（不设 TTL，由微信服务控制有效期）"""
-        await self._storage.set(WEIXIN_BOT_TOKEN, bot_token)
+    async def get_owner_id(self) -> str | None:
+        """读取扫码人的 iLink 用户 ID，旧凭证可能没有此字段。"""
+        return await self._storage.get(WEIXIN_OWNER_ID)
+
+    async def save_token(
+        self, bot_token: str, bot_id: str, base_url: str, *, owner_id: str | None = None
+    ) -> None:
+        """导入可信凭证。切换账号时清除上一账号的同步状态。"""
+        async with self._lock:
+            await self._save(bot_token, bot_id, base_url, owner_id)
+
+    async def _save(self, bot_token: str, bot_id: str, base_url: str, owner_id: str | None) -> None:
+        if not bot_token.strip() or not bot_id.strip():
+            raise ValueError("登录凭证不完整，请重新扫码")
+        previous = await self._storage.get(WEIXIN_BOT_ID)
+        owner = await self.get_owner_id()
+        # 先撤掉旧凭证，避免写入中断时将新身份与旧 token 配对。
+        await self._storage.delete(WEIXIN_BOT_TOKEN)
+        if previous != bot_id or owner != owner_id:
+            await self._storage.delete(WEIXIN_CURSOR, WEIXIN_INBOX, WEIXIN_OWNER_ID)
+        if owner_id:
+            await self._storage.set(WEIXIN_OWNER_ID, owner_id)
         await self._storage.set(WEIXIN_BOT_ID, bot_id)
         await self._storage.set(WEIXIN_BASE_URL, base_url or ILINK_BASE_URL)
-        logger.info("WeChat bot_token 已保存 | bot_id=%s", bot_id)
+        await self._storage.set(WEIXIN_BOT_TOKEN, bot_token)
+        await self._finish("confirmed")
 
     async def clear_token(self) -> None:
-        """清除已存储的 token 与登录流程状态（登出）
+        """退出绑定，清理凭证、扫码流程、游标和当前账号的收件数据。"""
+        async with self._lock:
+            await self._storage.delete(
+                WEIXIN_BOT_TOKEN,
+                WEIXIN_BOT_ID,
+                WEIXIN_BASE_URL,
+                WEIXIN_OWNER_ID,
+                WEIXIN_CURSOR,
+                WEIXIN_INBOX,
+                WEIXIN_LOGIN_STATUS,
+                *_QR_KEYS,
+            )
 
-        login_status 是无 TTL 写入的：若登出只删 token 三键，残留的 confirmed
-        会让 get_login_status 永远返回已登录，调用方无法重新发起扫码。
-        """
-        await self._storage.delete(
-            WEIXIN_BOT_TOKEN,
-            WEIXIN_BOT_ID,
-            WEIXIN_BASE_URL,
-            WEIXIN_LOGIN_STATUS,
-            WEIXIN_LOGIN_QR_TOKEN,
-            WEIXIN_LOGIN_QR_IMG,
-        )
-        logger.info("WeChat bot_token 已清除")
+    async def expire_token(self, token: str) -> bool:
+        """只失效当前凭证，保留同一账号重绑后的收件恢复点。"""
+        async with self._lock:
+            if await self._storage.get(WEIXIN_BOT_TOKEN) != token:
+                return False
+            await self._storage.delete(WEIXIN_BOT_TOKEN)
+            if not await self._storage.get(WEIXIN_LOGIN_QR_TOKEN):
+                await self._storage.delete(WEIXIN_LOGIN_STATUS)
+            return True
 
-    async def start_login(self) -> tuple[str, str]:
-        """
-        发起登录第一步：向 iLink 申请登录二维码
+    async def _finish(self, status: str) -> None:
+        await self._storage.delete(*_QR_KEYS)
+        await self._storage.set(WEIXIN_LOGIN_STATUS, status)
 
-        二维码 token 和图片内容暂存到存储（TTL=5min）。
+    async def start_login(self, *, verify_pin: bool = False) -> tuple[str, str]:
+        """申请本人绑定二维码。verify_pin 可主动请求手机 PIN 校验。"""
+        async with self._lock:
+            return await self._issue_qr(verify_pin)
 
-        Returns:
-            (qrcode_token, qrcode_img_content)
-        """
-        # 登录固定打 FIXED_BASE_URL（官方 login-qr.ts）
+    async def _issue_qr(self, verify_pin: bool) -> tuple[str, str]:
+        stored = await self._storage.get(WEIXIN_BOT_TOKEN)
         async with httpx.AsyncClient() as client:
-            tmp = ILinkClient(bot_token="", base_url=ILINK_LOGIN_BASE_URL)
-            # 携带本机已有 token，便于服务端返回 binded_redirect
-            local_tokens = [t for t in [await self._storage.get(WEIXIN_BOT_TOKEN)] if t]
-            qrcode_token, img = await tmp.get_qrcode(client, local_token_list=local_tokens)
+            qr, image = await ILinkClient("", ILINK_LOGIN_BASE_URL).get_qrcode(
+                client, local_token_list=[stored] if stored else [], verify_pin=verify_pin
+            )
+        await self._storage.set(WEIXIN_LOGIN_QR_TOKEN, qr, ttl=_QR_TTL)
+        await self._storage.set(WEIXIN_LOGIN_QR_IMG, image, ttl=_QR_TTL)
+        await self._storage.set(WEIXIN_LOGIN_PIN, "1" if verify_pin else "0", ttl=_QR_TTL)
+        await self._storage.delete(WEIXIN_LOGIN_ORIGIN)
+        await self._storage.set(WEIXIN_LOGIN_STATUS, "pending", ttl=_QR_TTL)
+        return qr, image
 
-        await self._storage.set(WEIXIN_LOGIN_QR_TOKEN, qrcode_token, ttl=_QR_TTL)
-        await self._storage.set(WEIXIN_LOGIN_QR_IMG, img, ttl=_QR_TTL)
-        await self._storage.set(
-            WEIXIN_LOGIN_STATUS, "pending", ttl=_QR_TTL * _QR_MAX_RETRY
-        )
-        logger.info("WeChat 登录二维码已生成，等待用户扫码...")
-        return qrcode_token, img
+    async def poll_login(self, *, verify_code: str = "") -> str:
+        """等待扫码结果。返回 need_verifycode 时，传入手机上的数字继续同一次绑定。
 
-    async def _poll_until_terminal(
-        self,
-        client: httpx.AsyncClient,
-        tmp: ILinkClient,
-        qrcode_token: str,
-    ) -> str:
+        只在下一次轮询提交一次 PIN，不写入存储。取消会直接传播。
         """
-        轮询二维码状态直到终态。
-
-        处理官方 v2.3.1 新增状态：
-          scaned_but_redirect  — 需切换轮询域名到 redirect_host 后继续
-          need_verifycode      — 需要验证码（无人值守环境无法输入，返回该状态供管理接口处理）
-          verify_code_blocked  — 验证码被封禁
-          binded_redirect      — 已在本端绑定，视为登录成功
-
-        Returns:
-            "confirmed" | "expired" | "need_verifycode" | "error"
-        """
-        # redirect 时会切换轮询目标域名（重建一个指向 redirect_host 的 client）
-        poll_client = tmp
-        while True:
-            try:
-                data = await poll_client.poll_qrcode_status(client, qrcode_token)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning("WeChat 登录轮询异常: %s", e)
-                await self._storage.set(WEIXIN_LOGIN_STATUS, "failed")
+        if verify_code and (
+            not verify_code.isascii() or not verify_code.isdigit() or len(verify_code) > 32
+        ):
+            raise ValueError("请输入手机微信显示的数字验证码")
+        if self._polling.locked():
+            raise RuntimeError("当前正在等待扫码，请勿重复轮询")
+        async with self._polling, httpx.AsyncClient() as client:
+            if verify_code and await self.get_login_status() != "need_verifycode":
+                raise ValueError("当前登录无需验证码，请重新确认扫码状态")
+            qr = await self._storage.get(WEIXIN_LOGIN_QR_TOKEN)
+            if not qr:
                 return "error"
-
-            status = data.get("status", "wait")
-
-            if status in ("confirmed", "binded_redirect"):
-                # binded_redirect：已在本端绑定；若响应带新 token 则更新，否则沿用已存 token
-                bot_token = data.get("bot_token")
-                if bot_token:
-                    await self.save_token(
-                        bot_token=bot_token,
-                        bot_id=data.get("ilink_bot_id", ""),
-                        base_url=data.get("baseurl") or ILINK_BASE_URL,
-                    )
-                await self._storage.set(WEIXIN_LOGIN_STATUS, "confirmed")
-                return "confirmed"
-
-            if status == "expired":
-                return "expired"
-
-            if status == "scaned_but_redirect":
-                redirect_host = data.get("redirect_host")
-                if redirect_host:
-                    # 切换轮询域名到 https://<redirect_host>（官方 login-qr.ts）
-                    poll_client = ILinkClient(
-                        bot_token="", base_url=f"https://{redirect_host}"
-                    )
-                    logger.info("WeChat 登录重定向轮询域名 → %s", redirect_host)
-                await asyncio.sleep(1)
-                continue
-
-            if status == "need_verifycode":
-                # 无人值守/网关场景无法读取 stdin，交由管理接口回传 verify_code 后重试
-                logger.warning("WeChat 登录需要验证码（need_verifycode）")
-                await self._storage.set(WEIXIN_LOGIN_STATUS, "need_verifycode")
-                return "need_verifycode"
-
-            if status == "verify_code_blocked":
-                logger.error("WeChat 登录验证码被封禁（verify_code_blocked）")
-                await self._storage.set(WEIXIN_LOGIN_STATUS, "failed")
-                return "error"
-
-            if status in ("wait", "scaned"):
-                await asyncio.sleep(2)
-            else:
-                logger.warning("WeChat 登录未知状态: %s", status)
-                await self._storage.set(WEIXIN_LOGIN_STATUS, "failed")
-                return "error"
-
-    async def poll_login(self) -> str:
-        """
-        等待扫码确认（阻塞，直到成功/失败）
-
-        二维码过期时自动重新申请（最多 _QR_MAX_RETRY 次）。
-
-        Returns:
-            "confirmed" — 登录成功，token 已写入存储
-            "expired"   — 二维码多次过期，放弃
-            "error"     — 网络异常或存储中无二维码
-        """
-        tmp = ILinkClient(bot_token="", base_url=ILINK_LOGIN_BASE_URL)
-        async with httpx.AsyncClient() as client:
             for attempt in range(_QR_MAX_RETRY):
-                qrcode_token = await self._storage.get(WEIXIN_LOGIN_QR_TOKEN)
-                if not qrcode_token:
-                    logger.warning("WeChat poll_login: 存储中无二维码，请先调用 start_login")
-                    return "error"
-
-                result = await self._poll_until_terminal(client, tmp, qrcode_token)
-                if result != "expired":
-                    return result
-
-                logger.info(
-                    "WeChat 二维码已过期，重新申请（第 %d/%d 次）",
-                    attempt + 1,
-                    _QR_MAX_RETRY,
-                )
-                qrcode_token, _ = await self.start_login()
-
-        await self._storage.set(WEIXIN_LOGIN_STATUS, "failed")
+                status = await self._poll_qr(client, qr, verify_code)
+                verify_code = ""
+                if status != "expired":
+                    return status
+                async with self._lock:
+                    if await self._storage.get(WEIXIN_LOGIN_QR_TOKEN) != qr:
+                        return "error"
+                    if attempt + 1 == _QR_MAX_RETRY:
+                        await self._finish("failed")
+                        return "expired"
+                    request_pin = await self._storage.get(WEIXIN_LOGIN_PIN) == "1"
+                    qr, _ = await self._issue_qr(request_pin)
         return "expired"
 
+    async def _poll_qr(self, client: httpx.AsyncClient, qr: str, code: str) -> str:
+        base = await self._storage.get(WEIXIN_LOGIN_ORIGIN) or ILINK_LOGIN_BASE_URL
+        failures = 0
+        while await self._storage.get(WEIXIN_LOGIN_QR_TOKEN) == qr:
+            try:
+                data = await ILinkClient("", weixin_origin(base)).poll_qrcode_status(
+                    client, qr, verify_code=code
+                )
+                failures = 0
+            except (httpx.TransportError, ILinkHTTPError, ValueError) as exc:
+                failures += 1
+                recoverable = isinstance(exc, httpx.TransportError) or (
+                    isinstance(exc, ILinkHTTPError) and exc.retryable
+                )
+                if recoverable and failures < 3:
+                    # 请求结果不明，避免自动重复提交同一个 PIN。
+                    code = ""
+                    await asyncio.sleep(failures)
+                    continue
+                logger.warning("微信扫码轮询失败 error=%s", type(exc).__name__)
+                data = {"status": "error"}
+            code = ""
+            async with self._lock:
+                # 长轮询期间可能已登出、换码或切换账号，迟到的结果不能重建旧绑定。
+                if await self._storage.get(WEIXIN_LOGIN_QR_TOKEN) != qr:
+                    return "error"
+                status = str(data.get("status") or "wait")
+                if "need_verifycode" in status:
+                    await self._storage.set(WEIXIN_LOGIN_STATUS, "need_verifycode", ttl=_QR_TTL)
+                    return "need_verifycode"
+                if status in ("expired", "verify_code_blocked"):
+                    return "expired"
+                if status in ("binded_redirect", "confirmed"):
+                    return await self._confirm(data)
+                if status == "scaned_but_redirect":
+                    try:
+                        base = weixin_origin("https://" + str(data.get("redirect_host") or ""))
+                    except ValueError:
+                        await self._finish("failed")
+                        return "error"
+                    await self._storage.set(WEIXIN_LOGIN_ORIGIN, base, ttl=_QR_TTL)
+                elif status not in ("wait", "scaned"):
+                    await self._finish("failed")
+                    return "error"
+                if status == "scaned":
+                    await self._storage.set(WEIXIN_LOGIN_STATUS, "pending", ttl=_QR_TTL)
+            await asyncio.sleep(2)
+        return "error"
+
+    async def _confirm(self, data: dict[str, object]) -> str:
+        """只接受本地已存在的同一绑定或完整的新凭证。调用者持有绑定锁。"""
+        token, bot_id = data.get("bot_token"), data.get("ilink_bot_id")
+        owner_id = data.get("ilink_user_id")
+        if data["status"] == "binded_redirect":
+            existing = await self.load_token()
+            if (
+                existing
+                and existing[1]
+                and (not bot_id or bot_id == existing[1])
+                and (not owner_id or owner_id == await self.get_owner_id())
+            ):
+                await self._finish("confirmed")
+                return "confirmed"
+        elif (
+            isinstance(token, str)
+            and token.strip()
+            and isinstance(bot_id, str)
+            and bot_id.strip()
+            and (owner_id is None or isinstance(owner_id, str))
+        ):
+            origin = data.get("baseurl") or ILINK_BASE_URL
+            if isinstance(origin, str):
+                try:
+                    base = weixin_origin(origin)
+                except ValueError:
+                    logger.warning("微信返回的登录地址无效")
+                else:
+                    await self._save(token, bot_id, base, (owner_id or "").strip() or None)
+                    return "confirmed"
+        await self._finish("failed")
+        return "error"
+
     async def get_pending_qrcode_img(self) -> str | None:
-        """获取当前待扫描的二维码图片内容（供管理接口展示）"""
+        """读取当前待扫描的二维码内容。"""
         return await self._storage.get(WEIXIN_LOGIN_QR_IMG)
 
     async def get_login_status(self) -> str:
-        """获取当前登录流程状态（pending / confirmed / failed / none）"""
-        status = await self._storage.get(WEIXIN_LOGIN_STATUS)
-        return status or "none"
+        """读取 pending、need_verifycode、confirmed、failed 或 none。"""
+        return await self._storage.get(WEIXIN_LOGIN_STATUS) or "none"

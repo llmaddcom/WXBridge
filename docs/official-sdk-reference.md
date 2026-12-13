@@ -1,8 +1,22 @@
 # 腾讯微信 iLink Bot 官方 SDK 深度参考
 
-> 基线：`@tencent-weixin/openclaw-weixin` **v2.4.6**（2026-06-22，npm 最新）
-> 初版基于 v2.0.1；本文档已按 v2.4.6 源码全量校订。
-> 版本间协议变化见 [§10 v2.0.1 → v2.4.6 协议变更](#10-v201--v246-协议变更)。
+## WXBridge 0.6.0 对照
+
+基础请求参考腾讯插件 2.4.10，扫码 PIN 参考 3.0.0-beta-1。协议以[微信后端 API 协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol_zh_CN.md)和[绑定与收件升级说明](https://github.com/Tencent/openclaw-weixin/blob/main/docs/release-notes-bot-realname-auth_zh_CN.md)为参考。服务端可能随账号和版本返回不同字段。
+
+| 范围 | 本库行为 |
+| --- | --- |
+| 客户端元数据 | `channel_version` 为 `2.4.10`，版本头为 `132106`，`bot_agent` 使用 WXBridge 版本 |
+| 本人扫码 | `POST get_bot_qrcode?bot_type=3`，可主动请求 PIN。任何包含 `need_verifycode` 的状态都需交给用户补充数字 |
+| 身份 | 读取 `ilink_user_id`，校验发送人、Bot 和群标识。未提供代绑他人所需的实名授权 |
+| 收件 | 宿主选择持久接单或即时回答。上游游标和待处理消息在同一个键中更新，详情见[可靠收件](../README.md#可靠收件) |
+| 发送 | 按 UTF-16 计数分段，保留发送回执，未知结果由宿主核实 |
+| 引用 | 保留上游给出的消息 ID、标题、正文和局部引用信息，不建立跨会话历史缓存 |
+| 语音 | 保留转写或原始媒体和编码编号，不假定所有语音均为 SILK |
+
+## 2.4.6 历史协议笔记
+
+下方保留当时的 TypeScript 客户端实现与协议样例，便于排查存量客户端。当前 Python 接口和恢复策略见 [README](../README.md)。
 
 > ⚠️ **两处旧版勘误**（v2.0.1 文档写错，v2.4.6 已核实）：
 > 1. CDN 媒体上传是 **POST**，不是 PUT（见 §5）。
@@ -247,7 +261,7 @@ while (!aborted) {
 | 跨批次队列 | ❌ 无，AI 处理期间新消息等下次 `getUpdates` |
 | 单用户隔离 | ❌ 无，不同用户消息也串行 |
 
-**与 WXBridge 设计对比：**
+**与旧版 WXBridge 设计对比**
 
 | | 官方 SDK | WXBridge |
 |---|---|---|
@@ -292,7 +306,7 @@ while (!aborted) {
       "type": 2,
       "image_item": {
         "media": {
-          "encrypt_query_param": "来自CDN PUT响应头 x-encrypted-param",
+          "encrypt_query_param": "来自CDN POST响应头 x-encrypted-param",
           "aes_key": "base64(aeskey_hex_bytes)",
           "encrypt_type": 1
         },
