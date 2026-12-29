@@ -3,6 +3,7 @@
 """
 
 import json
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -186,7 +187,7 @@ async def test_base_info_has_bot_agent_and_version() -> None:
         await ilink.getupdates(client, "")
     body = json.loads(captured[0].content)
     assert body["base_info"]["channel_version"] == "2.4.10"
-    assert body["base_info"]["bot_agent"] == "WXBridge/0.6.0"
+    assert body["base_info"]["bot_agent"] == "WXBridge/0.7.0"
 
 
 async def test_sendtyping_uses_ilink_user_id() -> None:
@@ -245,6 +246,36 @@ async def test_download_media_prefers_full_url() -> None:
         )
     assert data == b"hello-media"
     assert str(captured[0].url) == "https://direct.example.com/dl?x=1"
+
+
+@pytest.mark.parametrize("size", [31, 32, 33, 4096])
+async def test_download_stops_once_the_file_is_over_the_limit(size: int) -> None:
+    """超过上限就停止读取，不先把整份文件收进内存；刚好等于上限的照常返回。"""
+    pytest.importorskip("cryptography")
+    from wxbridge import MediaTooLargeError
+    from wxbridge.media import aes_encrypt, aes_key_to_b64, generate_aes_key
+
+    key = generate_aes_key()
+    data = bytes(size)
+    encrypted = aes_encrypt(data, key)
+    read = 0
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal read
+        for start in range(0, len(encrypted), 16):
+            read += 16
+            yield encrypted[start : start + 16]
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body()))
+    async with httpx.AsyncClient(transport=transport) as client:
+        call = ILinkClient("tok").download_media(client, "p", aes_key_to_b64(key), max_bytes=32)
+        if size <= 32:
+            assert await call == data
+            return
+        with pytest.raises(MediaTooLargeError) as error:
+            await call
+    assert error.value.max_bytes == 32
+    assert read <= 64
 
 
 async def test_get_qrcode_is_post_with_local_tokens() -> None:

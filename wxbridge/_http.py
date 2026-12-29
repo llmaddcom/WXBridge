@@ -47,9 +47,12 @@ def weixin_origin(url: str) -> str:
 
 
 async def private_request(
-    client: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+    client: httpx.AsyncClient, method: str, url: str, *, stream: bool = False, **kwargs: Any
 ) -> httpx.Response:
-    """HTTPX 默认在 INFO 输出完整 URL。只屏蔽本次含敏感参数的请求日志。"""
+    """HTTPX 默认在 INFO 输出完整 URL。只屏蔽本次含敏感参数的请求日志。
+
+    stream=True 时只读响应头，由调用方读完正文并关闭响应。
+    """
     request = client.build_request(method, url, **kwargs)
 
     def other_requests(record: logging.LogRecord) -> bool:
@@ -58,6 +61,6 @@ async def private_request(
     logger = logging.getLogger("httpx")
     logger.addFilter(other_requests)
     try:
-        return await client.send(request, follow_redirects=False)
+        return await client.send(request, stream=stream, follow_redirects=False)
     finally:
         logger.removeFilter(other_requests)

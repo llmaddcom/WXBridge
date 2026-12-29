@@ -162,6 +162,37 @@ async def test_structured_receipts_and_chunk_ids():
     assert all(len(b["item_list"][0]["text_item"]["text"]) <= 2000 for b in bodies)
 
 
+@pytest.mark.parametrize(
+    ("body", "ret", "status"),
+    [
+        ({"message_id": 7}, None, "accepted"),
+        ({"ret": 0, "message_id": 7}, 0, "accepted"),
+        ({"ret": 0}, 0, "unknown"),
+        ({}, None, "unknown"),
+        ({"ret": -2, "message_id": 7}, -2, "rejected"),
+    ],
+)
+async def test_message_id_decides_whether_a_send_was_accepted(body, ret, status):
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=body))
+    async with httpx.AsyncClient(transport=transport) as client:
+        (receipt,) = await ILinkClient("t").send_text(client, "owner", "ctx", "hi")
+    assert (receipt.ret, receipt.status) == (ret, status)
+
+
+def test_long_text_breaks_at_paragraphs_and_loses_nothing():
+    from wxbridge.ilink_client import _chunks
+
+    text = "\n\n".join(["字" * 900 + "\n" + "句" * 100] * 9)
+    parts = _chunks(text)
+    assert "".join(parts) == text and all(len(p) <= 4000 for p in parts)
+    assert all(p.endswith("\n\n") for p in parts[:-1])
+    lines = _chunks("\n".join(["行" * 500] * 12))
+    assert all(p.endswith("\n") and len(p) <= 4000 for p in lines[:-1])
+    # 断点太靠前时宁可硬切，不发一条很短的。
+    assert [len(p) for p in _chunks("头\n\n" + "字" * 5000)] == [4000, 1003]
+    assert _chunks("") == [""]
+
+
 def test_quote_voice_and_ids():
     (msg,) = parse_messages_from_raw(
         [
