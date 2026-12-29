@@ -6,7 +6,7 @@ from ._version import __version__
 from .adapter import AIAdapter, AIAdapterProtocol
 from .auth import WeixinAuth
 from .bridge import Receiver, WeixinBridge
-from .ilink_client import ILinkClient, ILinkHTTPError, PartialSendError
+from .ilink_client import ILinkClient, ILinkHTTPError, MediaTooLargeError, PartialSendError
 from .models import (
     AdapterReply,
     MediaReplyItem,
@@ -54,6 +54,7 @@ __all__ = [
     # HTTP 错误
     "ILinkHTTPError",
     "PartialSendError",
+    "MediaTooLargeError",
     # 日志配置
     "configure_logging",
 ]

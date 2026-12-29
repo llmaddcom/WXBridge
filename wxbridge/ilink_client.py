@@ -81,7 +81,8 @@ _TIMEOUT_GETUPDATES = 40  # 服务端长轮询 35s，客户端多留 5s 余量
 _TIMEOUT_SEND = 15
 _TIMEOUT_QR_POLL = 40
 _TIMEOUT_DEFAULT = 15
-_TIMEOUT_CDN = 60  # CDN 上传/下载可能较慢
+_TIMEOUT_CDN = 60  # CDN 上传可能较慢
+_TIMEOUT_DOWNLOAD_IDLE = 30  # 下载不限总时长，这么久没有新数据才算断流（官方 idleTimeoutMs）
 _TIMEOUT_TYPING = 10
 
 # 单条文本消息长度上限（分段发送时每段不超过此字符数）
@@ -139,17 +140,29 @@ def _business_error(data: dict[str, Any]) -> int | None:
 
 
 def _chunks(text: str) -> list[str]:
-    """按 UTF-16 代码单元计数，保持一个 Unicode 字符完整。"""
+    """按 UTF-16 代码单元计数，保持一个 Unicode 字符完整。
+
+    优先在空行处分段，其次换行，都没有才硬切。各段相连等于原文。
+    """
     result = []
-    start = length = 0
-    for i, char in enumerate(text):
-        width = 2 if ord(char) > 0xFFFF else 1
-        if length + width > _MAX_MESSAGE_LENGTH:
-            result.append(text[start:i])
-            start, length = i, 0
-        length += width
-    result.append(text[start:])
-    return result
+    while True:
+        length = end = 0
+        for char in text:
+            length += 2 if ord(char) > 0xFFFF else 1
+            if length > _MAX_MESSAGE_LENGTH:
+                break
+            end += 1
+        if end == len(text):
+            result.append(text)
+            return result
+        for mark in ("\n\n", "\n"):
+            found = text.rfind(mark, 0, end)
+            # 断点太靠前会切出很短的一段，不如换下一种。
+            if found >= end // 2:
+                end = found + len(mark)
+                break
+        result.append(text[:end])
+        text = text[end:]
 
 
 def _base_info() -> dict[str, str]:
@@ -344,6 +357,14 @@ class PartialSendError(Exception):
         self.client_id = client_id
 
 
+class MediaTooLargeError(ValueError):
+    """入站媒体超过调用方给的上限，已停止下载。"""
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__("微信媒体超过下载上限")
+        self.max_bytes = max_bytes
+
+
 class ILinkClient:
     """
     腾讯 iLink Bot API 客户端
@@ -447,10 +468,10 @@ class ILinkClient:
         if error:
             logger.warning("微信拒绝发送 ret=%d", error)
             return SendReceipt(client_id, error, message_id, "rejected")
+        # 正常的文字回执常常只有 message_id，不带 ret。只有 ret=0 而没有 message_id 时，
+        # 手机上多半收不到，不能当作已受理。
         ret = 0 if data.get("ret") == 0 else None
-        return SendReceipt(
-            client_id, ret, message_id, "accepted" if ret == 0 and message_id else "unknown"
-        )
+        return SendReceipt(client_id, ret, message_id, "accepted" if message_id else "unknown")
 
     async def sendmessage_items(
         self,
@@ -525,17 +546,23 @@ class ILinkClient:
         encrypt_query_param: str,
         aes_key_b64: str,
         full_url: str = "",
+        *,
+        max_bytes: int = 0,
     ) -> bytes:
         """
-        从 CDN 下载并解密媒体文件。
+        从 CDN 下载并解密媒体文件。不限总时长，30 秒没有新数据时超时。
 
         Args:
             encrypt_query_param: 来自消息 item 的 CDN query string（base64 编码）
             aes_key_b64:         来自消息 item 的 Base64 AES 密钥
             full_url:            服务端直出的完整下载 URL（优先，官方 v2.3.x+ media.full_url）
+            max_bytes:           原文件的字节上限，0 表示不限。超出时停止下载
 
         Returns:
             解密后的原始字节
+
+        Raises:
+            MediaTooLargeError: 文件超过 max_bytes
         """
         from .media import _require_cryptography, aes_decrypt, aes_key_from_b64
 
@@ -552,12 +579,23 @@ class ILinkClient:
             # 官方 SDK cdn-url.ts：/download?encrypted_query_param={url_encoded_param}
             encoded = urllib.parse.quote(encrypt_query_param, safe="")
             url = f"{CDN_BASE_URL}/download?encrypted_query_param={encoded}"
-        resp = await private_request(client, "GET", url, timeout=_TIMEOUT_CDN)
-        _check_response(resp)
-
-        encrypted = resp.content
-        key = aes_key_from_b64(aes_key_b64)
-        return aes_decrypt(encrypted, key)
+        resp = await private_request(
+            client, "GET", url, timeout=_TIMEOUT_DOWNLOAD_IDLE, stream=True
+        )
+        encrypted = bytearray()
+        try:
+            _check_response(resp)
+            async for block in resp.aiter_bytes():
+                encrypted += block
+                # 密文按 16 字节补齐，比原文件至多多一个分组。
+                if max_bytes and len(encrypted) > max_bytes + 16:
+                    raise MediaTooLargeError(max_bytes)
+        finally:
+            await resp.aclose()
+        data = aes_decrypt(bytes(encrypted), aes_key_from_b64(aes_key_b64))
+        if max_bytes and len(data) > max_bytes:
+            raise MediaTooLargeError(max_bytes)
+        return data
 
     async def getconfig(
         self,

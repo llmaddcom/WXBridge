@@ -1,6 +1,6 @@
 # 腾讯微信 iLink Bot 官方 SDK 深度参考
 
-## WXBridge 0.6.0 对照
+## WXBridge 0.7.0 对照
 
 基础请求参考腾讯插件 2.4.10，扫码 PIN 参考 3.0.0-beta-1。协议以[微信后端 API 协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol_zh_CN.md)和[绑定与收件升级说明](https://github.com/Tencent/openclaw-weixin/blob/main/docs/release-notes-bot-realname-auth_zh_CN.md)为参考。服务端可能随账号和版本返回不同字段。
 

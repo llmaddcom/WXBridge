@@ -96,13 +96,13 @@ async def reply(bridge: WeixinBridge, target: ReplyTarget, text: str, job_id: st
 
 ### 发送结果
 
-新接口 `bridge.send_text` 和底层 `ILinkClient.send_text` 返回各段的 `SendReceipt`。文本按 4000 个 UTF-16 代码单元分段，每段使用独立的 `client_id`。可传同一个 `run_id` 关联多段。
+新接口 `bridge.send_text` 和底层 `ILinkClient.send_text` 返回各段的 `SendReceipt`。文本每段至多 4000 个 UTF-16 代码单元，优先在空行和换行处断开，每段使用独立的 `client_id`。可传同一个 `run_id` 关联多段。
 
 | 状态 | 含义 | 建议处理 |
 | --- | --- | --- |
-| `accepted` | 微信返回成功码和消息 ID | 记录回执，用户是否已读仍未知 |
+| `accepted` | 微信返回消息 ID。正常回执常常不带成功码 | 记录回执，用户是否已读仍未知 |
 | `rejected` | 微信明确返回业务错误 | 停止后续分段，检查错误码 |
-| `unknown` | 响应缺少确认信息，例如只有成功码 | 留待核对，避免自动重发 |
+| `unknown` | 没有消息 ID，例如只有成功码。这种消息手机上多半收不到 | 留待核对，避免自动重发 |
 
 HTTP 失败、超时或无效响应会抛出异常。前面已有分段返回时，`PartialSendError.receipts` 保留先前回执，`client_id` 指向出错的分段。服务端是否按客户端 ID 去重没有保证。兼容接口 `sendmessage` 和 `sendmessage_items` 仍返回布尔值，只在收到明确拒绝的业务响应时返回 `False`。
 
@@ -137,7 +137,7 @@ def report(pdf: bytes) -> Reply:
 | 文件 | `item.type == 4`，含文件名和大小 | `Reply.file(data, filename)` |
 | 视频 | `item.type == 5` | `Reply.video(data, filename)` |
 
-设 `auto_download_media=True` 可在回调前下载解密，结果位于 `item.media_bytes`。下载失败或未开启下载时该字段为空。引用数据位于 `item.ref_msg`，包含上游给出的 `svr_id`、标题、文本和局部引用位置。只有 ID 时由宿主在当前用户的会话内查找原文。
+设 `auto_download_media=True` 可在回调前下载解密，结果位于 `item.media_bytes`。下载失败或未开启下载时该字段为空。自行下载时用 `ILinkClient.download_media`，`max_bytes` 限定原文件大小，超出抛出 `MediaTooLargeError`。下载不限总时长，30 秒没有新数据时超时。引用数据位于 `item.ref_msg`，包含上游给出的 `svr_id`、标题、文本和局部引用位置。只有 ID 时由宿主在当前用户的会话内查找原文。
 
 ## 本地调试
 
